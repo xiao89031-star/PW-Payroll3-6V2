@@ -22,6 +22,7 @@ import {
 import { translations } from './i18n/translations';
 import { getApiUrl } from './utils/apiClient';
 import { isAdminLoginPath } from './utils/cmsUrl';
+import { normalizeViteBasePath, stripBasePath } from './utils/basePath';
 import { calculatePayrollBreakdown, PAYROLL_KEYS } from './utils/payrollCalculator';
 import { DEFAULT_PAYROLL_TAX_SETTINGS } from './utils/payrollTaxEngine';
 import {
@@ -93,8 +94,12 @@ function CMSMain() {
   }, [employees]);
 
   useEffect(() => {
-    if (typeof window !== 'undefined' && user && isAuthorized && isAdminLoginPath(window.location.pathname)) {
-      window.history.replaceState({}, '', '/' + window.location.search);
+    if (typeof window === 'undefined' || !user || !isAuthorized) return;
+    const basePath = normalizeViteBasePath(import.meta.env.BASE_URL);
+    const relativePathname = stripBasePath(window.location.pathname, basePath);
+    if (isAdminLoginPath(relativePathname)) {
+      const targetRoot = basePath === './' ? './' : basePath;
+      window.history.replaceState({}, '', targetRoot + window.location.search);
     }
   }, [user, isAuthorized]);
 

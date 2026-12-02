@@ -152,6 +152,7 @@ const ALLOWED_STATIC_CORS_ORIGINS = new Set<string>([
   'https://pwpayroll.firebaseapp.com',
   'https://gen-lang-client-0948879103.web.app',
   'https://gen-lang-client-0948879103.firebaseapp.com',
+  'https://xiao89031-star.github.io',
 ]);
 
 app.use((req, res, next) => {
