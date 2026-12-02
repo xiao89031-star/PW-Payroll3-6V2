@@ -1,0 +1,344 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && 'email' in request.auth.token
+        && request.auth.token.email is string;
+    }
+
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    // Super Admin check: bootstrap superadmin OR active /admins/{email} with role == 'superadmin'
+    function isSuperAdmin() {
+      return isEmailVerified() && (
+        request.auth.token.email == 'xiao89031@gmail.com' ||
+        userEmail() == 'xiao89031@gmail.com' ||
+        (
+          exists(/databases/$(database)/documents/admins/$(userEmail())) &&
+          get(/databases/$(database)/documents/admins/$(userEmail())).data.get('role', '') == 'superadmin' &&
+          get(/databases/$(database)/documents/admins/$(userEmail())).data.get('status', 'active') == 'active'
+        )
+      );
+    }
+
+    // Any authorized active user in /admins (Super Admin, HR Manager, or Viewer)
+    function isAllowedAdmin() {
+      return isSuperAdmin() || (
+        isEmailVerified() && (
+          (
+            exists(/databases/$(database)/documents/admins/$(userEmail())) &&
+            get(/databases/$(database)/documents/admins/$(userEmail())).data.get('status', 'active') == 'active'
+          ) ||
+          (
+            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', 'active') == 'active'
+          )
+        )
+      );
+    }
+
+    // Active non-viewer HR Admin (blocks Viewer role from modifying records)
+    function isActiveNonViewerAdmin() {
+      return isSuperAdmin() || (
+        isEmailVerified() && (
+          (
+            exists(/databases/$(database)/documents/admins/$(userEmail())) &&
+            get(/databases/$(database)/documents/admins/$(userEmail())).data.get('status', 'active') == 'active' &&
+            get(/databases/$(database)/documents/admins/$(userEmail())).data.get('role', 'hr_manager') != 'viewer'
+          ) ||
+          (
+            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', 'active') == 'active' &&
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', 'hr_manager') != 'viewer'
+          )
+        )
+      );
+    }
+
+    function hasAdminPermission(perm) {
+      return isSuperAdmin() || (
+        isActiveNonViewerAdmin() && (
+          (
+            exists(/databases/$(database)/documents/admins/$(userEmail())) &&
+            perm in get(/databases/$(database)/documents/admins/$(userEmail())).data.get('permissions', [])
+          ) ||
+          (
+            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+            perm in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('permissions', [])
+          )
+        )
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_@.\\-]+$');
+    }
+
+    function isValidAdmin(data) {
+      return data.keys().hasAll(['email', 'role'])
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 128
+        && data.role in ['superadmin', 'hr_manager', 'viewer']
+        && (!('name' in data) || (data.name is string && data.name.size() <= 100))
+        && (!('status' in data) || data.status in ['active', 'disabled'])
+        && (!('permissions' in data) || (data.permissions is list && data.permissions.size() <= 30))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidLeavePolicy(data) {
+      return data.keys().hasAll([
+          'policyId',
+          'policyName',
+          'annualEntitlementDays',
+          'accrualMethod',
+          'leaveYearStartMonth',
+          'leaveYearStartDay',
+          'allowCarryForward',
+          'status'
+        ])
+        && data.policyId is string && data.policyId.size() > 0 && data.policyId.size() <= 64
+        && data.policyName is string && data.policyName.size() > 0 && data.policyName.size() <= 120
+        && data.annualEntitlementDays is number && data.annualEntitlementDays >= 0 && data.annualEntitlementDays <= 366
+        && data.accrualMethod in ['annual_allocation', 'monthly_accrual', 'custom_schedule']
+        && data.leaveYearStartMonth is number && data.leaveYearStartMonth >= 1 && data.leaveYearStartMonth <= 12
+        && data.leaveYearStartDay is number && data.leaveYearStartDay >= 1 && data.leaveYearStartDay <= 31
+        && data.allowCarryForward == false
+        && data.status in ['active', 'inactive']
+        && (!('description' in data) || (data.description is string && data.description.size() <= 500));
+    }
+
+    function isValidLeaveBalance(data) {
+      return data.keys().hasAll(['balanceId', 'employeeId', 'leaveYear', 'policyId', 'openingBalance', 'remainingBalance'])
+        && data.balanceId is string && data.balanceId.size() > 0 && data.balanceId.size() <= 128
+        && data.employeeId is string && data.employeeId.size() > 0 && data.employeeId.size() <= 50
+        && data.leaveYear is string && data.leaveYear.size() > 0 && data.leaveYear.size() <= 20
+        && data.policyId is string && data.policyId.size() > 0 && data.policyId.size() <= 64
+        && data.openingBalance is number
+        && data.remainingBalance is number;
+    }
+
+    function isValidLeaveRequest(data) {
+      return data.keys().hasAll(['requestId', 'employeeId', 'leaveType', 'leaveYear', 'startDate', 'endDate', 'totalDays', 'status'])
+        && data.requestId is string && data.requestId.size() > 0 && data.requestId.size() <= 128
+        && data.employeeId is string && data.employeeId.size() > 0 && data.employeeId.size() <= 50
+        && data.leaveType in ['annual', 'unpaid', 'sick', 'other']
+        && data.leaveYear is string && data.leaveYear.size() > 0 && data.leaveYear.size() <= 20
+        && data.startDate is string && data.startDate.size() > 0 && data.startDate.size() <= 20
+        && data.endDate is string && data.endDate.size() > 0 && data.endDate.size() <= 20
+        && data.totalDays is number && data.totalDays > 0 && data.totalDays <= 366
+        && data.status in ['pending', 'approved', 'rejected', 'cancelled']
+        && (!('reason' in data) || (data.reason is string && data.reason.size() <= 500));
+    }
+
+    function isValidLeaveTransaction(data) {
+      return data.keys().hasAll([
+          'transactionId',
+          'employeeId',
+          'leaveType',
+          'transactionType',
+          'days',
+          'previousBalance',
+          'newBalance',
+          'leaveYear',
+          'createdBy',
+          'createdTimestamp'
+        ])
+        && data.transactionId is string && data.transactionId.size() > 0 && data.transactionId.size() <= 128
+        && data.employeeId is string && data.employeeId.size() > 0 && data.employeeId.size() <= 50
+        && data.leaveType in ['annual', 'unpaid', 'sick', 'other']
+        && data.transactionType in ['annual_accrual', 'approved_leave', 'manual_adjustment', 'leave_expiration', 'reversal']
+        && data.days is number
+        && data.previousBalance is number
+        && data.newBalance is number
+        && data.leaveYear is string && data.leaveYear.size() > 0 && data.leaveYear.size() <= 20
+        && data.createdBy is string && data.createdBy.size() > 0 && data.createdBy.size() <= 128
+        && (!('reason' in data) || (data.reason is string && data.reason.size() <= 500));
+    }
+
+    function isValidLeavePolicyChangeLog(data) {
+      return data.keys().hasAll(['changeId', 'employeeId', 'newPolicyId', 'effectiveDate', 'changedBy', 'changedAt'])
+        && data.changeId is string && data.changeId.size() > 0 && data.changeId.size() <= 128
+        && data.employeeId is string && data.employeeId.size() > 0 && data.employeeId.size() <= 50
+        && data.newPolicyId is string && data.newPolicyId.size() > 0 && data.newPolicyId.size() <= 64
+        && data.effectiveDate is string && data.effectiveDate.size() > 0 && data.effectiveDate.size() <= 20
+        && data.changedBy is string && data.changedBy.size() > 0 && data.changedBy.size() <= 128
+        && (!('reason' in data) || (data.reason is string && data.reason.size() <= 500));
+    }
+
+    function isValidLeaveExpirationRun(data) {
+      return data.keys().hasAll([
+          'runId',
+          'employeeId',
+          'previousLeaveYear',
+          'newLeaveYear',
+          'expiredDays',
+          'newOpeningBalance',
+          'confirmedBy',
+          'confirmedAt'
+        ])
+        && data.runId is string && data.runId.size() > 0 && data.runId.size() <= 128
+        && data.employeeId is string && data.employeeId.size() > 0 && data.employeeId.size() <= 50
+        && data.previousLeaveYear is string && data.previousLeaveYear.size() > 0 && data.previousLeaveYear.size() <= 20
+        && data.newLeaveYear is string && data.newLeaveYear.size() > 0 && data.newLeaveYear.size() <= 20
+        && data.expiredDays is number
+        && data.newOpeningBalance == 0
+        && data.confirmedBy is string && data.confirmedBy.size() > 0 && data.confirmedBy.size() <= 128;
+    }
+
+    // Default deny all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 1. Admins Collection (only Super Admin can list/create/update/delete; admins can read their own profile)
+    match /admins/{adminId} {
+      allow get: if isEmailVerified() && (
+        isSuperAdmin() ||
+        adminId == userEmail() ||
+        adminId == request.auth.uid
+      );
+      allow list: if isSuperAdmin();
+      allow create, update: if isSuperAdmin()
+        && isValidId(adminId)
+        && isValidAdmin(request.resource.data)
+        && !(adminId == 'xiao89031@gmail.com' && request.resource.data.get('status', 'active') != 'active');
+      allow delete: if isSuperAdmin() && isValidId(adminId) && adminId != 'xiao89031@gmail.com';
+    }
+
+    // 2. Employees Collection (Viewer read-only; active HR/Super Admin write)
+    match /employees/{employeeDocId} {
+      allow get: if isAllowedAdmin() && isValidId(employeeDocId);
+      allow list: if isAllowedAdmin();
+      allow create, update, delete: if isActiveNonViewerAdmin() && isValidId(employeeDocId);
+    }
+
+    // 3. Payroll Months Collection
+    match /payrollMonths/{monthId} {
+      allow get: if isAllowedAdmin() && isValidId(monthId);
+      allow list: if isAllowedAdmin();
+      allow create, update, delete: if isActiveNonViewerAdmin() && isValidId(monthId);
+    }
+
+    // 4. Payroll Records Collection
+    match /payrollRecords/{recordId} {
+      allow get: if isAllowedAdmin() && isValidId(recordId);
+      allow list: if isAllowedAdmin();
+      allow create, update, delete: if isActiveNonViewerAdmin() && isValidId(recordId);
+    }
+
+    // 5. Telegram Settings Collection
+    // Writes restricted strictly to Super Admin; server reads 'default' during webhook/polling
+    match /telegramSettings/{settingId} {
+      allow get: if isAllowedAdmin() || settingId == 'default';
+      allow list: if isSuperAdmin();
+      allow create, update, delete: if isSuperAdmin() && isValidId(settingId);
+    }
+
+    // 6. Message Logs Collection
+    match /messageLogs/{logId} {
+      allow get: if isAllowedAdmin() && isValidId(logId);
+      allow list: if isAllowedAdmin();
+      allow create, update, delete: if isActiveNonViewerAdmin() && isValidId(logId);
+    }
+
+    // 7. Confirmation Records Collection
+    match /confirmationRecords/{confirmationId} {
+      allow get: if isAllowedAdmin() && isValidId(confirmationId);
+      allow list: if isAllowedAdmin();
+      allow create, update, delete: if isActiveNonViewerAdmin() && isValidId(confirmationId);
+    }
+
+    // 8. Audit Logs Collection (append-only for active admins; no delete by viewers)
+    match /auditLogs/{logId} {
+      allow get: if isAllowedAdmin() && isValidId(logId);
+      allow list: if isAllowedAdmin();
+      allow create: if isActiveNonViewerAdmin() && isValidId(logId);
+      allow update, delete: if isSuperAdmin() && isValidId(logId);
+    }
+
+    // 9. Processed Telegram Updates Collection (Atomic idempotent deduplication tracking)
+    match /telegramUpdates/{updateId} {
+      allow get, create: if isValidId(updateId);
+      allow list, update, delete: if isSuperAdmin();
+    }
+
+    // 10. Annual Leave Policies Collection (Super Admin or explicit leave_policies writes; active admins/viewers read)
+    match /annualLeavePolicies/{policyId} {
+      allow get: if isAllowedAdmin() && isValidId(policyId);
+      allow list: if isAllowedAdmin();
+      allow create, update: if (isSuperAdmin() || hasAdminPermission('leave_policies'))
+        && isValidId(policyId)
+        && isValidLeavePolicy(request.resource.data);
+      allow delete: if isSuperAdmin() && isValidId(policyId);
+    }
+
+    // 11. Employee Leave Balances Collection
+    match /employeeLeaveBalances/{balanceId} {
+      allow get: if isAllowedAdmin() && isValidId(balanceId);
+      allow list: if isAllowedAdmin();
+      allow create, update: if (
+          isSuperAdmin() ||
+          hasAdminPermission('leave_policies') ||
+          hasAdminPermission('leave_adjust') ||
+          hasAdminPermission('leave_approve') ||
+          hasAdminPermission('leave_expire')
+        )
+        && isValidId(balanceId)
+        && isValidLeaveBalance(request.resource.data);
+      allow delete: if false;
+    }
+
+    // 12. Leave Policy Change History (Immutable append-only)
+    match /leavePolicyChangeLogs/{changeId} {
+      allow get: if isAllowedAdmin() && isValidId(changeId);
+      allow list: if isAllowedAdmin();
+      allow create: if (isSuperAdmin() || hasAdminPermission('leave_policies'))
+        && isValidId(changeId)
+        && isValidLeavePolicyChangeLog(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // 13. Leave Requests Collection
+    match /leaveRequests/{requestId} {
+      allow get: if isAllowedAdmin() && isValidId(requestId);
+      allow list: if isAllowedAdmin();
+      allow create: if (isSuperAdmin() || hasAdminPermission('leave_requests') || hasAdminPermission('leave_approve'))
+        && isValidId(requestId)
+        && isValidLeaveRequest(request.resource.data);
+      allow update: if (isSuperAdmin() || hasAdminPermission('leave_approve') || hasAdminPermission('leave_requests'))
+        && isValidId(requestId)
+        && isValidLeaveRequest(request.resource.data);
+      allow delete: if false;
+    }
+
+    // 14. Leave Balance Transactions Ledger (Immutable append-only)
+    match /leaveBalanceTransactions/{transactionId} {
+      allow get: if isAllowedAdmin() && isValidId(transactionId);
+      allow list: if isAllowedAdmin();
+      allow create: if isActiveNonViewerAdmin()
+        && isValidId(transactionId)
+        && isValidLeaveTransaction(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // 15. Leave Expiration Runs Collection (Immutable year-end execution log)
+    match /leaveExpirationRuns/{runId} {
+      allow get: if isAllowedAdmin() && isValidId(runId);
+      allow list: if isAllowedAdmin();
+      allow create: if (isSuperAdmin() || hasAdminPermission('leave_expire'))
+        && isValidId(runId)
+        && isValidLeaveExpirationRun(request.resource.data);
+      allow update, delete: if false;
+    }
+  }
+}

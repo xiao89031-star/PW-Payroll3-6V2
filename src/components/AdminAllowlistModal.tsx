@@ -1,0 +1,1146 @@
+import React, { useState, useEffect } from 'react';
+import { Admin, AdminRoleValue, Language } from '../types';
+import { translations } from '../i18n/translations';
+import {
+  getAdmins,
+  subscribeAdmins,
+  addAdmin,
+  updateAdminStatus,
+  deleteAdmin,
+  getDefaultPermissionsForRole,
+  BOOTSTRAP_ADMIN_EMAIL,
+} from '../services/db';
+import {
+  resolveCmsAccessUrl,
+  buildAdminLoginUrl,
+  deriveSharedAiStudioUrl,
+  validatePublicCmsUrlInput,
+  CmsUrlProbeStatus,
+} from '../utils/cmsUrl';
+import { getApiUrl } from '../utils/apiClient';
+import { useAuth } from '../context/AuthContext';
+import { auth } from '../firebase';
+import {
+  ShieldCheck,
+  Plus,
+  Trash2,
+  X,
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Mail,
+  Link2,
+  Copy,
+  Check,
+  Ban,
+  UserCheck,
+  Globe,
+  Edit3,
+  RefreshCw,
+} from 'lucide-react';
+
+interface AdminAllowlistModalProps {
+  language: Language;
+  onClose: () => void;
+}
+
+export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
+  language,
+  onClose,
+}) => {
+  const { user, isSuperAdmin } = useAuth();
+  const t = translations[language];
+  const actorEmail = user?.email || BOOTSTRAP_ADMIN_EMAIL;
+
+  const [admins, setAdmins] = useState<Admin[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [newEmail, setNewEmail] = useState('');
+  const [newName, setNewName] = useState('');
+  const [newRole, setNewRole] = useState<AdminRoleValue>('hr_manager');
+  const [newPermissions, setNewPermissions] = useState<string[]>(getDefaultPermissionsForRole('hr_manager'));
+  const [submitting, setSubmitting] = useState(false);
+  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{ id: string; email: string } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Deployed CMS Access URL state
+  const [cmsUrlLoading, setCmsUrlLoading] = useState(true);
+  const [cmsAccessUrl, setCmsAccessUrl] = useState<string | null>(null);
+  const [cmsLoginUrl, setCmsLoginUrl] = useState<string | null>(null);
+  const [cmsUrlReachable, setCmsUrlReachable] = useState<boolean | null>(null);
+  const [cmsUrlProbeStatus, setCmsUrlProbeStatus] = useState<CmsUrlProbeStatus | null>(null);
+  const [cmsUrlUnavailableMsg, setCmsUrlUnavailableMsg] = useState<string | null>(null);
+  const [suggestedSharedUrl, setSuggestedSharedUrl] = useState<string | null>(null);
+  const [suggestedSharedReachable, setSuggestedSharedReachable] = useState(false);
+  const [pwpayrollHostingReachable, setPwpayrollHostingReachable] = useState(false);
+  const [showDeployGuide, setShowDeployGuide] = useState(false);
+  const [isEditingUrl, setIsEditingUrl] = useState(false);
+  const [customUrlInput, setCustomUrlInput] = useState('');
+  const [savingUrl, setSavingUrl] = useState(false);
+  const [urlError, setUrlError] = useState<string | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  const isDemoMode =
+    typeof window !== 'undefined' &&
+    window.location.search.includes('demo_admin=1') &&
+    !auth.currentUser;
+
+  const fetchAdminsOnce = async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      if (isDemoMode) {
+        setAdmins([]);
+        setLoading(false);
+        return;
+      }
+      const list = await getAdmins();
+      setAdmins(list);
+    } catch (err: any) {
+      console.error(err);
+      setErrorMsg(err?.message || 'Failed to load admin list from Firestore.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadAccessUrl = async () => {
+    setCmsUrlLoading(true);
+    setUrlError(null);
+    try {
+      if (isDemoMode) {
+        const demoSaved = (localStorage.getItem('hr_cms_public_url_override') || '').trim();
+        const derived = deriveSharedAiStudioUrl(window.location.host);
+        setSuggestedSharedUrl(derived);
+        setSuggestedSharedReachable(false);
+        setPwpayrollHostingReachable(false);
+        const resolved = resolveCmsAccessUrl({
+          publicCmsUrlEnv: demoSaved || (import.meta as any).env?.VITE_PUBLIC_CMS_URL,
+          requestProtocol: window.location.protocol.replace(':', ''),
+          requestHost: window.location.host,
+        });
+        if (resolved.available && resolved.url) {
+          setCmsAccessUrl(resolved.url);
+          setCmsLoginUrl(buildAdminLoginUrl(resolved.url));
+          setCustomUrlInput(demoSaved || resolved.url);
+          setCmsUrlUnavailableMsg(null);
+          const isDemoUnpublished = resolved.url.includes('gen-lang-client-0948879103.web.app');
+          setCmsUrlReachable(!isDemoUnpublished);
+          setCmsUrlProbeStatus(isDemoUnpublished ? 'site_not_found' : 'live');
+        } else {
+          setCmsAccessUrl(null);
+          setCmsLoginUrl(null);
+          setCmsUrlReachable(false);
+          setCmsUrlProbeStatus('site_not_found');
+          setCustomUrlInput(demoSaved || '');
+          setCmsUrlUnavailableMsg(
+            resolved.message || 'CMS is not deployed yet and does not have a live deployed link.'
+          );
+        }
+        return;
+      }
+
+      if (auth.currentUser) {
+        const idToken = await auth.currentUser.getIdToken();
+        const res = await fetch(getApiUrl('/api/system/access-url'), {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setSuggestedSharedUrl(data?.suggestedSharedUrl || deriveSharedAiStudioUrl(window.location.host));
+          setSuggestedSharedReachable(Boolean(data?.suggestedSharedReachable));
+          setPwpayrollHostingReachable(Boolean(data?.pwpayrollHostingReachable));
+          if (data?.available && data?.url) {
+            setCmsAccessUrl(data.url);
+            setCmsLoginUrl(data.loginUrl || buildAdminLoginUrl(data.url));
+            setCustomUrlInput(data.savedPublicUrl || data.url);
+            setCmsUrlReachable(typeof data.reachable === 'boolean' ? data.reachable : null);
+            setCmsUrlProbeStatus(data.probeStatus || null);
+            setCmsUrlUnavailableMsg(null);
+            return;
+          }
+          setCmsAccessUrl(null);
+          setCmsLoginUrl(null);
+          setCmsUrlReachable(false);
+          setCmsUrlProbeStatus(data?.probeStatus || 'site_not_found');
+          setCustomUrlInput(data?.savedPublicUrl || '');
+          setCmsUrlUnavailableMsg(
+            data?.message || 'CMS is not deployed to an independent public URL yet.'
+          );
+          return;
+        }
+      }
+
+      // Fallback check using configured public env or current browser origin (rejects localhost and AI Studio dev auth-bridge URLs)
+      setSuggestedSharedUrl(deriveSharedAiStudioUrl(window.location.host));
+      setSuggestedSharedReachable(false);
+      setPwpayrollHostingReachable(false);
+      const resolved = resolveCmsAccessUrl({
+        publicCmsUrlEnv: (import.meta as any).env?.VITE_PUBLIC_CMS_URL,
+        requestProtocol: window.location.protocol.replace(':', ''),
+        requestHost: window.location.host,
+      });
+      if (resolved.available && resolved.url) {
+        setCmsAccessUrl(resolved.url);
+        setCmsLoginUrl(buildAdminLoginUrl(resolved.url));
+        setCustomUrlInput(resolved.url);
+        setCmsUrlReachable(null);
+        setCmsUrlProbeStatus(null);
+        setCmsUrlUnavailableMsg(null);
+      } else {
+        setCmsAccessUrl(null);
+        setCmsLoginUrl(null);
+        setCmsUrlReachable(false);
+        setCmsUrlProbeStatus('site_not_found');
+        setCmsUrlUnavailableMsg(
+          resolved.message || 'CMS is not deployed yet and does not have a live deployed link.'
+        );
+      }
+    } catch {
+      setCmsAccessUrl(null);
+      setCmsLoginUrl(null);
+      setCmsUrlReachable(false);
+      setCmsUrlProbeStatus('unreachable');
+      setCmsUrlUnavailableMsg('Unable to retrieve deployed CMS Access URL right now.');
+    } finally {
+      setCmsUrlLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isSuperAdmin) {
+      setLoading(false);
+      setCmsUrlLoading(false);
+      return;
+    }
+
+    let unsub: (() => void) | null = null;
+    if (isDemoMode) {
+      setAdmins([]);
+      setLoading(false);
+    } else if (auth.currentUser) {
+      setLoading(true);
+      unsub = subscribeAdmins(
+        (list) => {
+          setAdmins(list);
+          setLoading(false);
+        },
+        () => {
+          fetchAdminsOnce();
+        }
+      );
+    } else {
+      fetchAdminsOnce();
+    }
+
+    loadAccessUrl();
+
+    return () => {
+      if (unsub) unsub();
+    };
+  }, [isSuperAdmin]);
+
+  const handleSavePublicUrl = async (overrideRaw?: string) => {
+    const rawValue = overrideRaw !== undefined ? overrideRaw : customUrlInput;
+    const validation = validatePublicCmsUrlInput(rawValue);
+    if (!validation.valid) {
+      setUrlError(validation.error || 'Invalid URL');
+      return;
+    }
+
+    const targetPublicUrl = validation.normalizedUrl;
+
+    setSavingUrl(true);
+    setUrlError(null);
+    setNotice(null);
+    try {
+      if (isDemoMode) {
+        if (targetPublicUrl) {
+          const nextLoginUrl = buildAdminLoginUrl(targetPublicUrl);
+          localStorage.setItem('hr_cms_public_url_override', targetPublicUrl);
+          setCmsAccessUrl(targetPublicUrl);
+          setCmsLoginUrl(nextLoginUrl);
+          setCustomUrlInput(targetPublicUrl);
+          setCmsUrlUnavailableMsg(null);
+          const isDemoUnpublished = targetPublicUrl.includes('gen-lang-client-0948879103.web.app');
+          setCmsUrlReachable(!isDemoUnpublished);
+          setCmsUrlProbeStatus(isDemoUnpublished ? 'site_not_found' : 'live');
+          setNotice(
+            language === 'zh'
+              ? `已更新管理员登录链接：${nextLoginUrl}`
+              : `Updated admin login link to ${nextLoginUrl}`
+          );
+        } else {
+          localStorage.removeItem('hr_cms_public_url_override');
+          setCmsAccessUrl(null);
+          setCmsLoginUrl(null);
+          setCmsUrlReachable(false);
+          setCmsUrlProbeStatus('site_not_found');
+          setCustomUrlInput('');
+          setNotice(language === 'zh' ? '已清除无效登录链接。' : 'Cleared custom login URL.');
+        }
+        setIsEditingUrl(false);
+        return;
+      }
+
+      if (!auth.currentUser) {
+        throw new Error('Authentication required to save CMS Login URL.');
+      }
+      const idToken = await auth.currentUser.getIdToken();
+      const res = await fetch(getApiUrl('/api/system/access-url'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ publicCmsUrl: targetPublicUrl || '' }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || 'Failed to save CMS Login URL.');
+      }
+      if (data.available && data.url) {
+        setCmsAccessUrl(data.url);
+        setCmsLoginUrl(data.loginUrl || buildAdminLoginUrl(data.url));
+        setCustomUrlInput(data.savedPublicUrl || data.url);
+        setCmsUrlReachable(typeof data.reachable === 'boolean' ? data.reachable : true);
+        setCmsUrlProbeStatus(data.probeStatus || 'live');
+        setCmsUrlUnavailableMsg(null);
+      } else {
+        setCmsAccessUrl(null);
+        setCmsLoginUrl(null);
+        setCmsUrlReachable(false);
+        setCmsUrlProbeStatus(data?.probeStatus || 'site_not_found');
+        setCustomUrlInput('');
+        setCmsUrlUnavailableMsg(
+          data?.message || 'CMS is not deployed to an independent public URL yet.'
+        );
+      }
+      setIsEditingUrl(false);
+      setNotice(
+        data.loginUrl
+          ? language === 'zh'
+            ? `已保存管理员登录链接：${data.loginUrl}`
+            : `Saved admin login link: ${data.loginUrl}`
+          : language === 'zh'
+          ? '已清除自定义登录域名。'
+          : 'Cleared custom login URL.'
+      );
+    } catch (err: any) {
+      setUrlError(err?.message || 'Failed to save CMS Login URL.');
+    } finally {
+      setSavingUrl(false);
+    }
+  };
+
+  const handleCopyAccessUrl = async () => {
+    const linkToCopy = cmsLoginUrl || cmsAccessUrl;
+    if (!linkToCopy) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(linkToCopy);
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 2000);
+    } catch {
+      // Fallback copy via temporary input element
+      try {
+        const temp = document.createElement('textarea');
+        temp.value = linkToCopy;
+        temp.style.position = 'fixed';
+        temp.style.opacity = '0';
+        document.body.appendChild(temp);
+        temp.select();
+        document.execCommand('copy');
+        document.body.removeChild(temp);
+        setCopiedUrl(true);
+        setTimeout(() => setCopiedUrl(false), 2000);
+      } catch {
+        setErrorMsg('Unable to copy link automatically. Please select and copy the URL manually.');
+      }
+    }
+  };
+
+  const handleAddAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !newEmail.trim()) return;
+
+    const cleanEmail = newEmail.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setErrorMsg('Please enter a valid Google email address.');
+      return;
+    }
+
+    setSubmitting(true);
+    setErrorMsg(null);
+    setNotice(null);
+    const assignedPerms =
+      newRole === 'superadmin'
+        ? getDefaultPermissionsForRole('superadmin')
+        : newPermissions.length > 0
+        ? newPermissions
+        : getDefaultPermissionsForRole('hr_manager');
+
+    try {
+      if (isDemoMode) {
+        const demoItem: Admin = {
+          id: cleanEmail,
+          email: cleanEmail,
+          name: newName.trim(),
+          role: newRole,
+          status: 'active',
+          permissions: assignedPerms,
+          createdAt: new Date().toISOString(),
+        };
+        setAdmins((prev) => [...prev.filter((a) => a.email !== cleanEmail), demoItem]);
+      } else {
+        await addAdmin(
+          {
+            email: cleanEmail,
+            name: newName.trim(),
+            role: newRole,
+            status: 'active',
+            permissions: assignedPerms,
+          },
+          actorEmail
+        );
+      }
+      setNewEmail('');
+      setNewName('');
+      setNewRole('hr_manager');
+      setNewPermissions(getDefaultPermissionsForRole('hr_manager'));
+      setNotice(
+        `Added ${cleanEmail} (${
+          newRole === 'superadmin'
+            ? 'Super Admin'
+            : newRole === 'viewer'
+            ? 'Viewer (Read-Only)'
+            : 'HR Manager'
+        }) as Active Admin.`
+      );
+    } catch (err: any) {
+      console.error(err);
+      setErrorMsg(err?.message || 'Failed to save admin to Firestore.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRoleChange = async (admin: Admin, nextRole: AdminRoleValue) => {
+    if (!isSuperAdmin) return;
+    if (admin.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) return;
+    setErrorMsg(null);
+    setNotice(null);
+    setActionBusyId(admin.email);
+    try {
+      if (isDemoMode) {
+        setAdmins((prev) =>
+          prev.map((a) =>
+            a.email === admin.email
+              ? { ...a, role: nextRole, permissions: getDefaultPermissionsForRole(nextRole) }
+              : a
+          )
+        );
+      } else {
+        await addAdmin(
+          {
+            ...admin,
+            role: nextRole,
+            status: admin.status || 'active',
+            permissions: getDefaultPermissionsForRole(nextRole),
+          },
+          actorEmail
+        );
+      }
+      setNotice(
+        `Updated ${admin.email} role to ${
+          nextRole === 'superadmin'
+            ? 'Super Admin'
+            : nextRole === 'viewer'
+            ? 'Viewer (Read-Only)'
+            : 'HR Manager'
+        }.`
+      );
+    } catch (err: any) {
+      console.error(err);
+      setErrorMsg(err?.message || 'Failed to update admin role in Firestore.');
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const handleToggleStatus = async (admin: Admin) => {
+    if (!isSuperAdmin) return;
+    if (admin.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+      setErrorMsg('Cannot disable the root Super Admin.');
+      return;
+    }
+
+    const currentStatus = admin.status === 'disabled' ? 'disabled' : 'active';
+    const nextStatus = currentStatus === 'disabled' ? 'active' : 'disabled';
+
+    setErrorMsg(null);
+    setNotice(null);
+    setActionBusyId(admin.email);
+    try {
+      if (isDemoMode) {
+        setAdmins((prev) =>
+          prev.map((a) => (a.email === admin.email ? { ...a, status: nextStatus } : a))
+        );
+      } else {
+        await updateAdminStatus(admin.id || admin.email, admin.email, nextStatus, actorEmail);
+      }
+      setNotice(
+        nextStatus === 'disabled'
+          ? `Disabled access for ${admin.email}. They have been blocked immediately.`
+          : `Re-enabled access for ${admin.email}.`
+      );
+    } catch (err: any) {
+      console.error(err);
+      setErrorMsg(err?.message || 'Failed to update admin status in Firestore.');
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const handleConfirmDeleteAdmin = async () => {
+    if (!isSuperAdmin || !pendingDelete) return;
+    const { id: adminId, email } = pendingDelete;
+    if (email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+      setErrorMsg('Cannot remove the root Super Admin.');
+      setPendingDelete(null);
+      return;
+    }
+
+    setErrorMsg(null);
+    setNotice(null);
+    setActionBusyId(email);
+    try {
+      if (isDemoMode) {
+        setAdmins((prev) => prev.filter((a) => a.email.toLowerCase() !== email.toLowerCase()));
+      } else {
+        await deleteAdmin(adminId, email, actorEmail);
+      }
+      setNotice(`Removed ${email} from HR Admin allowlist and revoked access.`);
+      setPendingDelete(null);
+    } catch (err: any) {
+      console.error(err);
+      setErrorMsg(err?.message || 'Failed to remove admin from Firestore.');
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const configuredAdmins = admins.filter(
+    (a) => a.email.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
+  );
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/65 backdrop-blur-xs">
+      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+        {/* Header */}
+        <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-2.5">
+            <ShieldCheck className="w-5 h-5 text-emerald-400" />
+            <div>
+              <h3 className="font-bold text-base">{t.adminsTitle}</h3>
+              <p className="text-xs text-slate-400">{t.adminsSubtitle}</p>
+            </div>
+          </div>
+          <button onClick={onClose} className="text-slate-400 hover:text-white transition" aria-label="Close">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Temporary 2-second Toast Notification */}
+        {copiedUrl && (
+          <div
+            data-testid="copy-cms-url-toast"
+            className="fixed bottom-6 right-6 z-[60] bg-slate-900 text-white px-4 py-2.5 rounded-xl shadow-xl border border-emerald-500/40 flex items-center gap-2 text-xs font-semibold"
+          >
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>{language === 'zh' ? '已复制登录链接' : 'CMS Link Copied'}</span>
+          </div>
+        )}
+
+        {/* Scrollable Content */}
+        <div className="p-6 space-y-5 overflow-y-auto flex-1">
+          {!isSuperAdmin ? (
+            <div className="bg-red-50 border border-red-200 text-red-800 p-4 rounded-xl text-xs flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+              <span>Access denied. Only Super Admins can manage HR administrator permissions.</span>
+            </div>
+          ) : (
+            <>
+              {/* Deployed CMS Admin Login Link & Copy Link */}
+              <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-blue-950">
+                    <Link2 className="w-4 h-4 text-blue-600 shrink-0" />
+                    <span>
+                      {language === 'zh' ? 'CMS 管理员登录链接 (可复制发给其他人)' : 'CMS Admin Login Link'}
+                    </span>
+                    {!cmsUrlLoading && cmsLoginUrl && cmsUrlReachable === true && (
+                      <span
+                        data-testid="cms-url-live-badge"
+                        className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200"
+                      >
+                        {language === 'zh' ? '已上线可访问' : 'Live'}
+                      </span>
+                    )}
+                    {!cmsUrlLoading && cmsLoginUrl && cmsUrlReachable === false && (
+                      <span
+                        data-testid="cms-url-dead-badge"
+                        className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-100 text-red-800 border border-red-200"
+                      >
+                        {language === 'zh' ? '未部署 (404)' : 'Not Deployed (404)'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {copiedUrl && (
+                      <span
+                        data-testid="copy-cms-url-feedback"
+                        className="text-[11px] font-semibold text-emerald-700 flex items-center gap-1"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        {language === 'zh' ? '已复制链接' : 'CMS Link Copied'}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={cmsUrlLoading}
+                      onClick={() => loadAccessUrl()}
+                      data-testid="recheck-cms-url-btn"
+                      className="flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-blue-800 px-2 py-0.5 rounded hover:bg-blue-100/70 transition disabled:opacity-50"
+                      title={language === 'zh' ? '重新检测链接是否已上线' : 'Re-check URL reachability'}
+                    >
+                      <RefreshCw className={`w-3 h-3 ${cmsUrlLoading ? 'animate-spin' : ''}`} />
+                      <span>{language === 'zh' ? '检测' : 'Check'}</span>
+                    </button>
+                    {cmsLoginUrl && !isEditingUrl && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomUrlInput(cmsAccessUrl || '');
+                          setUrlError(null);
+                          setIsEditingUrl(true);
+                        }}
+                        data-testid="edit-cms-url-btn"
+                        className="flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:text-blue-900 px-2 py-0.5 rounded hover:bg-blue-100/70 transition"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        <span>{language === 'zh' ? '修改域名' : 'Configure'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {cmsUrlLoading ? (
+                  <p className="text-[11px] text-slate-500">
+                    {language === 'zh' ? '正在检测正式登录链接连通性...' : 'Checking live CMS Login URL reachability...'}
+                  </p>
+                ) : cmsLoginUrl && !isEditingUrl ? (
+                  <div className="space-y-2">
+                    {cmsUrlReachable === false && (
+                      <div
+                        data-testid="cms-url-unreachable-warning"
+                        className="text-[11px] text-red-900 bg-red-50 border border-red-200 rounded-lg p-2.5 space-y-2"
+                      >
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                          <div>
+                            <div className="font-bold">
+                              {cmsUrlProbeStatus === 'site_not_found'
+                                ? language === 'zh'
+                                  ? '当前链接返回 404 (Site Not Found)，在其他浏览器打不开！'
+                                  : 'This URL currently returns 404 (Site Not Found) in other browsers!'
+                                : language === 'zh'
+                                ? '当前链接无法从公网直接打开，其他浏览器会登录失败。'
+                                : 'This URL is not publicly reachable from other browsers.'}
+                            </div>
+                            <p className="text-red-800/90 mt-0.5">
+                              {language === 'zh'
+                                ? '原因：该域名尚未部署应用。请先点击 AI Studio 右上角「Share / Deploy」发布应用，或按下方指引部署 https://pwpayroll.web.app。'
+                                : 'Reason: No app is deployed on this host yet. Click Share / Deploy in AI Studio first, or deploy https://pwpayroll.web.app using the steps below.'}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 pl-6">
+                          {suggestedSharedReachable && suggestedSharedUrl && (
+                            <button
+                              type="button"
+                              disabled={savingUrl}
+                              onClick={() => handleSavePublicUrl(suggestedSharedUrl)}
+                              className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] transition"
+                            >
+                              {language === 'zh' ? '切换为已上线共享链接' : 'Switch to Live Shared URL'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={savingUrl}
+                            onClick={() => handleSavePublicUrl('')}
+                            data-testid="clear-dead-cms-url-btn"
+                            className="px-2.5 py-1 rounded-md bg-white border border-red-300 text-red-700 hover:bg-red-100/60 font-semibold text-[11px] transition"
+                          >
+                            {language === 'zh' ? '清除此无效链接' : 'Clear Invalid Link'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        value={cmsLoginUrl}
+                        data-testid="cms-access-url-input"
+                        onClick={(e) => (e.target as HTMLInputElement).select()}
+                        className={`flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono bg-white border rounded-lg select-all ${
+                          cmsUrlReachable === false
+                            ? 'border-red-300 text-red-700 line-through'
+                            : 'border-blue-200 text-slate-800'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={handleCopyAccessUrl}
+                        disabled={cmsUrlReachable === false}
+                        data-testid="copy-cms-url-btn"
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold shrink-0 transition disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        {copiedUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{language === 'zh' ? '复制链接' : 'Copy Link'}</span>
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-600">
+                      {language === 'zh'
+                        ? '默认登录路径为 /pwpayroll；如绑定含 pwpayroll 的短域名（如 https://pwpayroll.web.app）或短链接，将自动精简为最短地址。记得将域名加入 Firebase Authorized domains。'
+                        : 'Default login path is /pwpayroll. If you bind a short domain containing pwpayroll (e.g. https://pwpayroll.web.app) or a custom short link, no extra suffix is added. Ensure the domain is in Firebase Authorized domains.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div data-testid="cms-url-config-panel" className="space-y-2.5">
+                    {!cmsLoginUrl && (
+                      <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2 space-y-1">
+                        <div className="font-bold">
+                          {language === 'zh'
+                            ? '当前应用尚未发布到公网，无法直接在其他浏览器打开登录'
+                            : 'App is not deployed to a public URL yet'}
+                        </div>
+                        <div>
+                          {language === 'zh'
+                            ? '请先点击 AI Studio 右上角「Share / Deploy」发布应用，发布后点击右上角「检测」即可自动获取可跨浏览器登录的链接；如已部署 https://pwpayroll.web.app 或自定义域名，可在下方填入：'
+                            : cmsUrlUnavailableMsg || 'Click Share / Deploy in AI Studio first, then click Check above. If you already deployed https://pwpayroll.web.app or a custom domain, enter it below:'}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="url"
+                        value={customUrlInput}
+                        onChange={(e) => {
+                          setCustomUrlInput(e.target.value);
+                          if (urlError) setUrlError(null);
+                        }}
+                        placeholder="https://pwpayroll.web.app"
+                        data-testid="custom-cms-url-input"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono bg-white border border-blue-300 rounded-lg text-slate-800"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingUrl}
+                        onClick={() => handleSavePublicUrl()}
+                        data-testid="save-cms-url-btn"
+                        className="px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold shrink-0 transition disabled:opacity-50"
+                      >
+                        {savingUrl
+                          ? language === 'zh' ? '验证中...' : 'Checking...'
+                          : language === 'zh' ? '验证并保存' : 'Verify & Save'}
+                      </button>
+                      {isEditingUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsEditingUrl(false);
+                            setUrlError(null);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 text-xs font-semibold hover:bg-slate-50"
+                        >
+                          {t.cancel}
+                        </button>
+                      )}
+                    </div>
+
+                    {(suggestedSharedReachable || pwpayrollHostingReachable) && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="text-slate-500 flex items-center gap-1">
+                          <Globe className="w-3 h-3" />
+                          {language === 'zh' ? '已上线地址快速填入：' : 'Live URLs:'}
+                        </span>
+                        {pwpayrollHostingReachable && (
+                          <button
+                            type="button"
+                            onClick={() => setCustomUrlInput('https://pwpayroll.web.app')}
+                            data-testid="quickfill-pwpayroll-url-btn"
+                            className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-300 text-emerald-800 hover:bg-emerald-100 font-mono text-[10px]"
+                          >
+                            https://pwpayroll.web.app ✓
+                          </button>
+                        )}
+                        {suggestedSharedReachable && suggestedSharedUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setCustomUrlInput(suggestedSharedUrl)}
+                            data-testid="quickfill-shared-url-btn"
+                            className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-300 text-emerald-800 hover:bg-emerald-100 font-mono text-[10px]"
+                          >
+                            Shared URL (ais-pre) ✓
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {urlError && (
+                      <div data-testid="cms-url-error" className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+                        {urlError}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Collapsible Deployment & https://pwpayroll.web.app Guide */}
+                <div className="pt-1 border-t border-blue-200/70">
+                  <button
+                    type="button"
+                    onClick={() => setShowDeployGuide((prev) => !prev)}
+                    data-testid="toggle-deploy-guide-btn"
+                    className="text-[11px] font-semibold text-blue-700 hover:text-blue-900 flex items-center gap-1"
+                  >
+                    <Globe className="w-3 h-3" />
+                    <span>
+                      {language === 'zh'
+                        ? showDeployGuide
+                          ? '收起上线与 https://pwpayroll.web.app 配置指引'
+                          : '如何让其他浏览器正常登录 / 启用 https://pwpayroll.web.app？'
+                        : showDeployGuide
+                        ? 'Hide deployment & pwpayroll.web.app guide'
+                        : 'How to enable cross-browser login / https://pwpayroll.web.app?'}
+                    </span>
+                  </button>
+                  {showDeployGuide && (
+                    <div
+                      data-testid="deploy-guide-panel"
+                      className="mt-2 text-[11px] text-slate-700 bg-white border border-blue-200/80 rounded-lg p-2.5 space-y-2 leading-relaxed"
+                    >
+                      <div>
+                        <span className="font-bold text-slate-900">
+                          {language === 'zh' ? '方式一（最快 · 1 分钟）：AI Studio 一键发布' : 'Option 1 (Fastest): Deploy via AI Studio'}
+                        </span>
+                        <p className="text-slate-600 mt-0.5">
+                          {language === 'zh'
+                            ? '点击页面右上角「Share / Deploy」部署到 Cloud Run → 将生成的域名加入 Firebase Console → Authentication → Settings → Authorized domains → 返回本页点击「检测」即可自动获取可用链接。'
+                            : 'Click Share / Deploy in AI Studio → add the deployed hostname to Firebase Console → Authentication → Settings → Authorized domains → click Check above.'}
+                        </p>
+                      </div>
+                      <div>
+                        <span className="font-bold text-slate-900">
+                          {language === 'zh' ? '方式二（固定短域名）：启用 https://pwpayroll.web.app' : 'Option 2 (Short Domain): Launch https://pwpayroll.web.app'}
+                        </span>
+                        <p className="text-slate-600 mt-0.5">
+                          {language === 'zh'
+                            ? '1) 先完成方式一获取后端 Cloud Run 地址；2) 在本地执行以下命令创建并部署 Firebase Hosting 站点 pwpayroll；3) 在 Firebase Authorized domains 加入 pwpayroll.web.app：'
+                            : '1) Deploy backend via Option 1; 2) Run the commands below locally to create & deploy site pwpayroll; 3) Add pwpayroll.web.app to Firebase Authorized domains:'}
+                        </p>
+                        <pre className="mt-1 bg-slate-900 text-emerald-300 rounded p-2 text-[10px] font-mono overflow-x-auto select-all">{`firebase login
+firebase hosting:sites:create pwpayroll --project gen-lang-client-0948879103
+VITE_API_BASE_URL=<你的CloudRun地址> npm run build
+firebase deploy --only hosting --project gen-lang-client-0948879103`}</pre>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {errorMsg && (
+                <div className="bg-red-50 border border-red-200 text-red-800 p-3 rounded-xl text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              {notice && (
+                <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 p-3 rounded-xl text-xs flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>{notice}</span>
+                </div>
+              )}
+
+              {/* In-Modal Delete Confirmation Bar (No browser window.confirm) */}
+              {pendingDelete && (
+                <div
+                  data-testid="confirm-delete-admin-panel"
+                  className="bg-red-50 border border-red-300 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                >
+                  <div className="text-red-900">
+                    <div className="font-bold">Remove administrator permanently?</div>
+                    <div className="text-red-700 mt-0.5">
+                      <span className="font-mono font-semibold">{pendingDelete.email}</span> will immediately lose CMS access.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setPendingDelete(null)}
+                      className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmDeleteAdmin}
+                      disabled={actionBusyId === pendingDelete.email}
+                      data-testid="confirm-delete-admin-btn"
+                      className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold disabled:opacity-50"
+                    >
+                      {actionBusyId === pendingDelete.email ? 'Deleting...' : 'Confirm Delete'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Add Admin Form */}
+              <form onSubmit={handleAddAdmin} className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
+                <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                  {t.addAdmin}
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      {t.adminEmail}
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={newEmail}
+                      onChange={(e) => setNewEmail(e.target.value)}
+                      placeholder="hr.manager@company.com"
+                      data-testid="new-admin-email-input"
+                      className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 font-mono bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Full Name
+                    </label>
+                    <input
+                      type="text"
+                      value={newName}
+                      onChange={(e) => setNewName(e.target.value)}
+                      placeholder="HR Officer"
+                      data-testid="new-admin-name-input"
+                      className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between pt-1">
+                  <div className="flex items-center gap-2">
+                    <label className="text-[11px] font-semibold text-slate-600">Role:</label>
+                    <select
+                      value={newRole}
+                      onChange={(e) => {
+                        const nextRole = e.target.value as AdminRoleValue;
+                        setNewRole(nextRole);
+                        setNewPermissions(getDefaultPermissionsForRole(nextRole));
+                      }}
+                      data-testid="new-admin-role-select"
+                      className="text-xs px-2 py-1 rounded border border-slate-300 bg-white"
+                    >
+                      <option value="hr_manager">{t.hrManager}</option>
+                      <option value="viewer">{t.viewer}</option>
+                      <option value="superadmin">{t.superadmin}</option>
+                    </select>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    data-testid="submit-add-admin-btn"
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold shadow transition disabled:opacity-50"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{submitting ? 'Saving...' : 'Add Admin'}</span>
+                  </button>
+                </div>
+
+                {/* Permission Scopes */}
+                <div className="pt-1 border-t border-slate-200/80">
+                  <div className="text-[11px] font-semibold text-slate-600 mb-1.5">
+                    Assigned Permissions:
+                  </div>
+                  <div className="flex flex-wrap gap-3 text-[11px] text-slate-700">
+                    {[
+                      { id: 'employees', label: 'Employees' },
+                      { id: 'payroll', label: 'Monthly Payroll' },
+                      { id: 'telegram_send', label: 'Send Telegram' },
+                      { id: 'audit_logs', label: 'Audit Logs' },
+                      { id: 'leave_view', label: 'Leave View' },
+                      { id: 'leave_requests', label: 'Leave Requests' },
+                      { id: 'leave_approve', label: 'Approve Leave' },
+                      { id: 'leave_adjust', label: 'Adjust Balance' },
+                      { id: 'leave_policies', label: 'Leave Policies' },
+                      { id: 'leave_expire', label: 'Year-End Expire' },
+                    ].map((perm) => {
+                      const checked = newRole === 'superadmin' || newPermissions.includes(perm.id);
+                      const isLockedOutForViewer = newRole === 'viewer' && !['employees', 'payroll', 'leave_view', 'audit_logs'].includes(perm.id);
+                      return (
+                        <label key={perm.id} className="flex items-center gap-1.5 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            disabled={newRole === 'superadmin' || isLockedOutForViewer}
+                            checked={isLockedOutForViewer ? false : checked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setNewPermissions((prev) => Array.from(new Set([...prev, perm.id])));
+                              } else {
+                                setNewPermissions((prev) => prev.filter((p) => p !== perm.id));
+                              }
+                            }}
+                            className="rounded border-slate-300 text-blue-600"
+                          />
+                          <span>{perm.label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </form>
+
+              {/* List of Admins */}
+              <div>
+                <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-2">
+                  Authorized Accounts ({configuredAdmins.length + 1})
+                </h4>
+
+                <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto border border-slate-200 rounded-xl">
+                  {/* Permanent Bootstrap Superadmin */}
+                  <div className="p-3 bg-blue-50/50 flex items-center justify-between text-xs">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Mail className="w-4 h-4 text-blue-600 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="font-mono font-bold text-slate-900 truncate">{BOOTSTRAP_ADMIN_EMAIL}</div>
+                        <div className="text-[10px] text-blue-700 font-semibold">Root Superadmin (Platform Default)</div>
+                      </div>
+                    </div>
+                    <span className="bg-blue-200/60 text-blue-800 text-[10px] font-semibold px-2 py-0.5 rounded shrink-0">
+                      Permanent
+                    </span>
+                  </div>
+
+                  {loading && (
+                    <div className="p-3 text-center text-slate-400 text-xs">Loading administrators...</div>
+                  )}
+
+                  {/* Firestore Configured Admins */}
+                  {!loading &&
+                    configuredAdmins.map((a) => {
+                      const isDisabled = a.status === 'disabled';
+                      const isBusy = actionBusyId === a.email;
+                      return (
+                        <div
+                          key={a.id || a.email}
+                          data-testid={`admin-row-${a.email}`}
+                          className={`p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs ${
+                            isDisabled ? 'bg-slate-50/90 opacity-80' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Mail className={`w-4 h-4 shrink-0 ${isDisabled ? 'text-slate-300' : 'text-slate-400'}`} />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-mono font-medium text-slate-800 truncate">{a.email}</span>
+                                <span
+                                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                    isDisabled
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-emerald-100 text-emerald-800'
+                                  }`}
+                                >
+                                  {isDisabled ? 'Disabled' : 'Active'}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-slate-400 truncate">
+                                {a.name || 'Admin'}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <select
+                              value={a.role}
+                              disabled={isBusy}
+                              onChange={(e) => handleRoleChange(a, e.target.value as AdminRoleValue)}
+                              className="text-[11px] px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 disabled:opacity-50"
+                              aria-label={`Role for ${a.email}`}
+                            >
+                              <option value="hr_manager">{t.hrManager}</option>
+                              <option value="viewer">{t.viewer}</option>
+                              <option value="superadmin">{t.superadmin}</option>
+                            </select>
+
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleToggleStatus(a)}
+                              data-testid={`toggle-admin-status-${a.email}`}
+                              className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-semibold transition disabled:opacity-50 ${
+                                isDisabled
+                                  ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                                  : 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                              }`}
+                              title={isDisabled ? 'Enable Admin' : 'Disable Admin'}
+                            >
+                              {isDisabled ? <UserCheck className="w-3 h-3" /> : <Ban className="w-3 h-3" />}
+                              <span>{isDisabled ? 'Enable' : 'Disable'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setPendingDelete({ id: a.id || a.email, email: a.email })}
+                              data-testid={`delete-admin-btn-${a.email}`}
+                              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition disabled:opacity-50"
+                              title="Delete Admin"
+                              aria-label={`Delete ${a.email}`}
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end shrink-0">
+          <button
+            onClick={onClose}
+            className="px-4 py-2 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-900 rounded-lg transition"
+          >
+            {t.close}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
