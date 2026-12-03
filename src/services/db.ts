@@ -78,8 +78,13 @@ import {
   sanitizeLeavePolicyForFirestore,
 } from '../utils/employeePayload';
 
-// Hardcoded initial bootstrap admin email from system metadata
-export const BOOTSTRAP_ADMIN_EMAIL = 'xiao89031@gmail.com';
+export const BOOTSTRAP_ADMIN_EMAIL = 'tttaaa220011@gmail.com';
+export const BOOTSTRAP_ADMIN_EMAILS = ['tttaaa220011@gmail.com', 'xiao89031@gmail.com'];
+
+export function isBootstrapAdminEmail(email: string | null | undefined): boolean {
+  if (!email) return false;
+  return BOOTSTRAP_ADMIN_EMAILS.includes(email.toLowerCase().trim());
+}
 
 // ---------------------- ADMIN SERVICE ----------------------
 
@@ -163,7 +168,7 @@ export async function getAdminProfile(
   if (!email) return { isAuthorized: false, isDisabled: false, role: null };
   const normalizedEmail = email.toLowerCase().trim();
 
-  if (normalizedEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+  if (isBootstrapAdminEmail(normalizedEmail)) {
     return {
       isAuthorized: true,
       isDisabled: false,
@@ -241,7 +246,7 @@ export function subscribeOwnAdminProfile(
   onError?: (err: unknown) => void
 ): Unsubscribe {
   const normalizedEmail = email.toLowerCase().trim();
-  if (normalizedEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+  if (isBootstrapAdminEmail(normalizedEmail)) {
     onUpdate({
       isAuthorized: true,
       isDisabled: false,
@@ -450,7 +455,7 @@ export async function addAdmin(admin: Admin, actedByEmail?: string): Promise<voi
  */
 export async function ensureBootstrapAdminRecord(email: string, name?: string): Promise<void> {
   const normalizedEmail = email.toLowerCase().trim();
-  if (!normalizedEmail || normalizedEmail !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) return;
+  if (!normalizedEmail || !isBootstrapAdminEmail(normalizedEmail)) return;
 
   try {
     const ref = doc(db, 'admins', normalizedEmail);
@@ -491,7 +496,7 @@ export async function updateAdminStatus(
   if (!normalizedEmail) {
     throw new Error('Admin email is required.');
   }
-  if (normalizedEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+  if (isBootstrapAdminEmail(normalizedEmail)) {
     throw new Error('Cannot disable the root Super Admin.');
   }
 
@@ -539,7 +544,7 @@ export async function deleteAdmin(
   actedByEmail?: string
 ): Promise<void> {
   const normalizedEmail = (email || adminId).toLowerCase().trim();
-  if (normalizedEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+  if (isBootstrapAdminEmail(normalizedEmail)) {
     throw new Error('Cannot remove the root Super Admin.');
   }
 
@@ -554,7 +559,7 @@ export async function deleteAdmin(
     }
 
     for (const targetId of idsToDelete) {
-      if (targetId === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) continue;
+      if (isBootstrapAdminEmail(targetId)) continue;
       await deleteDoc(doc(db, 'admins', targetId));
     }
 

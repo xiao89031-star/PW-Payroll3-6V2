@@ -9,6 +9,7 @@ import {
   deleteAdmin,
   getDefaultPermissionsForRole,
   BOOTSTRAP_ADMIN_EMAIL,
+  isBootstrapAdminEmail,
 } from '../services/db';
 import {
   resolveCmsAccessUrl,
@@ -125,7 +126,7 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
           setCmsLoginUrl(buildAdminLoginUrl(resolved.url));
           setCustomUrlInput(demoSaved || resolved.url);
           setCmsUrlUnavailableMsg(null);
-          const isDemoUnpublished = resolved.url.includes('gen-lang-client-0948879103.web.app');
+          const isDemoUnpublished = resolved.url.includes('gen-lang-client-0566822470.web.app');
           setCmsUrlReachable(!isDemoUnpublished);
           setCmsUrlProbeStatus(isDemoUnpublished ? 'site_not_found' : 'live');
         } else {
@@ -263,7 +264,7 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
           setCmsLoginUrl(nextLoginUrl);
           setCustomUrlInput(targetPublicUrl);
           setCmsUrlUnavailableMsg(null);
-          const isDemoUnpublished = targetPublicUrl.includes('gen-lang-client-0948879103.web.app');
+          const isDemoUnpublished = targetPublicUrl.includes('gen-lang-client-0566822470.web.app');
           setCmsUrlReachable(!isDemoUnpublished);
           setCmsUrlProbeStatus(isDemoUnpublished ? 'site_not_found' : 'live');
           setNotice(
@@ -431,7 +432,7 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
 
   const handleRoleChange = async (admin: Admin, nextRole: AdminRoleValue) => {
     if (!isSuperAdmin) return;
-    if (admin.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) return;
+    if (isBootstrapAdminEmail(admin.email)) return;
     setErrorMsg(null);
     setNotice(null);
     setActionBusyId(admin.email);
@@ -474,7 +475,7 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
 
   const handleToggleStatus = async (admin: Admin) => {
     if (!isSuperAdmin) return;
-    if (admin.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+    if (isBootstrapAdminEmail(admin.email)) {
       setErrorMsg('Cannot disable the root Super Admin.');
       return;
     }
@@ -509,7 +510,7 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
   const handleConfirmDeleteAdmin = async () => {
     if (!isSuperAdmin || !pendingDelete) return;
     const { id: adminId, email } = pendingDelete;
-    if (email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+    if (isBootstrapAdminEmail(email)) {
       setErrorMsg('Cannot remove the root Super Admin.');
       setPendingDelete(null);
       return;
@@ -535,7 +536,7 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
   };
 
   const configuredAdmins = admins.filter(
-    (a) => a.email.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
+    (a) => !isBootstrapAdminEmail(a.email)
   );
 
   return (
@@ -858,9 +859,9 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
                             : '1) Deploy backend via Option 1; 2) Run the commands below locally to create & deploy site pwpayroll; 3) Add pwpayroll.web.app to Firebase Authorized domains:'}
                         </p>
                         <pre className="mt-1 bg-slate-900 text-emerald-300 rounded p-2 text-[10px] font-mono overflow-x-auto select-all">{`firebase login
-firebase hosting:sites:create pwpayroll --project gen-lang-client-0948879103
+firebase hosting:sites:create pwpayroll --project gen-lang-client-0566822470
 VITE_API_BASE_URL=<你的CloudRun地址> npm run build
-firebase deploy --only hosting --project gen-lang-client-0948879103`}</pre>
+firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                       </div>
                     </div>
                   )}

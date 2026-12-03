@@ -150,8 +150,8 @@ const PORT = Number(process.env.PORT) || 3000;
 const ALLOWED_STATIC_CORS_ORIGINS = new Set<string>([
   'https://pwpayroll.web.app',
   'https://pwpayroll.firebaseapp.com',
-  'https://gen-lang-client-0948879103.web.app',
-  'https://gen-lang-client-0948879103.firebaseapp.com',
+  'https://gen-lang-client-0566822470.web.app',
+  'https://gen-lang-client-0566822470.firebaseapp.com',
   'https://xiao89031-star.github.io',
 ]);
 
@@ -2010,7 +2010,7 @@ app.get('/api/system/access-url', async (req: Request, res: Response) => {
       deriveSharedAiStudioUrl(process.env.APP_URL) ||
       deriveSharedAiStudioUrl(requestHost);
     const pwpayrollHostingUrl = 'https://pwpayroll.web.app';
-    const firebaseHostingUrl = 'https://gen-lang-client-0948879103.web.app';
+    const firebaseHostingUrl = 'https://gen-lang-client-0566822470.web.app';
 
     const liveRequestHostResult = resolveCmsAccessUrl({
       requestProtocol,

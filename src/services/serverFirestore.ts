@@ -29,7 +29,8 @@ const __dirname = path.dirname(__filename);
 const adminApp = getApps().length === 0 ? initializeApp({ projectId: config.projectId }) : getApps()[0];
 const adminAuth = getAuth(adminApp);
 
-export const BOOTSTRAP_ADMIN_EMAIL = 'xiao89031@gmail.com';
+export const BOOTSTRAP_ADMIN_EMAIL = 'tttaaa220011@gmail.com';
+export const BOOTSTRAP_ADMIN_EMAILS = ['tttaaa220011@gmail.com', 'xiao89031@gmail.com'];
 
 // Server-side disk cache directory for offline resilience and Telegram callback access
 const DATA_DIR = path.join(process.cwd(), '.data');
@@ -376,7 +377,7 @@ export async function verifyAdminToken(authHeader?: string): Promise<{
       throw new Error('Forbidden: A verified email address is required.');
     }
 
-    const isBootstrap = email === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
+    const isBootstrap = BOOTSTRAP_ADMIN_EMAILS.includes(email);
     if (isBootstrap) {
       return {
         uid: decoded.uid,

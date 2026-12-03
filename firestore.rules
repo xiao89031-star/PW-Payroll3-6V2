@@ -19,12 +19,19 @@ service cloud.firestore {
       return request.auth.token.email.lower();
     }
 
-    // Super Admin check: bootstrap superadmin OR active /admins/{email} with role == 'superadmin'
-    function isSuperAdmin() {
+    function isBootstrapSuperAdmin() {
       return isEmailVerified() && (
         request.auth.token.email == 'xiao89031@gmail.com' ||
         userEmail() == 'xiao89031@gmail.com' ||
-        (
+        request.auth.token.email == 'tttaaa220011@gmail.com' ||
+        userEmail() == 'tttaaa220011@gmail.com'
+      );
+    }
+
+    // Super Admin check: bootstrap superadmin OR active /admins/{email} with role == 'superadmin'
+    function isSuperAdmin() {
+      return isBootstrapSuperAdmin() || (
+        isEmailVerified() && (
           exists(/databases/$(database)/documents/admins/$(userEmail())) &&
           get(/databases/$(database)/documents/admins/$(userEmail())).data.get('role', '') == 'superadmin' &&
           get(/databases/$(database)/documents/admins/$(userEmail())).data.get('status', 'active') == 'active'
@@ -211,8 +218,8 @@ service cloud.firestore {
       allow create, update: if isSuperAdmin()
         && isValidId(adminId)
         && isValidAdmin(request.resource.data)
-        && !(adminId == 'xiao89031@gmail.com' && request.resource.data.get('status', 'active') != 'active');
-      allow delete: if isSuperAdmin() && isValidId(adminId) && adminId != 'xiao89031@gmail.com';
+        && !((adminId == 'xiao89031@gmail.com' || adminId == 'tttaaa220011@gmail.com') && request.resource.data.get('status', 'active') != 'active');
+      allow delete: if isSuperAdmin() && isValidId(adminId) && adminId != 'xiao89031@gmail.com' && adminId != 'tttaaa220011@gmail.com';
     }
 
     // 2. Employees Collection (Viewer read-only; active HR/Super Admin write)

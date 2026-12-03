@@ -11,9 +11,11 @@ import {
   signOut as fbSignOut,
   onAuthStateChanged,
 } from 'firebase/auth';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { auth, testConnection } from '../firebase';
 import {
   BOOTSTRAP_ADMIN_EMAIL,
+  isBootstrapAdminEmail,
   ensureBootstrapAdminRecord,
   getDefaultPermissionsForRole,
   subscribeOwnAdminProfile,
@@ -27,7 +29,7 @@ export function formatFirebaseAuthError(err: unknown, fallback: string): string 
   const code = (err as any)?.code || '';
   const msg = err instanceof Error ? err.message : String(err || '');
   if (code === 'auth/operation-not-allowed') {
-    return 'Email/Password sign-in is not enabled in Firebase Authentication yet. Super Admin must enable Email/Password in Firebase Console → Authentication → Sign-in method.';
+    return `Email/Password sign-in is not enabled on Firebase project "${firebaseConfig.projectId}" yet. Please click "Sign in with Google" below, or enable Email/Password in Firebase Console → Authentication → Sign-in method.`;
   }
   if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
     return 'Invalid email address or password. If you are a new admin, switch to "Activate Account" first.';
@@ -126,9 +128,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     const emailLower = currentUser.email.toLowerCase().trim();
-    const isBootstrap = emailLower === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
+    const isBootstrap = isBootstrapAdminEmail(emailLower);
 
-    if (!currentUser.emailVerified && !isBootstrap) {
+    if (!currentUser.emailVerified) {
       setIsAuthorized(false);
       setIsDisabled(false);
       setIsEmailUnverified(true);
@@ -273,7 +275,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       provider.setCustomParameters({ prompt: 'select_account' });
       await signInWithPopup(auth, provider);
     } catch (err: unknown) {
-      console.error('Sign-in error:', err);
+      console.warn('Sign-in warning:', err);
       setAuthError(formatFirebaseAuthError(err, 'Google sign-in failed. Please try again.'));
     }
   };
@@ -284,7 +286,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const cleanEmail = email.trim().toLowerCase();
       await signInWithEmailAndPassword(auth, cleanEmail, password);
     } catch (err: unknown) {
-      console.error('Email sign-in error:', err);
+      console.warn('Email sign-in warning:', err);
       const msg = formatFirebaseAuthError(err, 'Sign-in failed. Please check your credentials.');
       setAuthError(msg);
       throw new Error(msg);
@@ -303,7 +305,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsEmailUnverified(!cred.user.emailVerified);
       return { verificationSent: true };
     } catch (err: unknown) {
-      console.error('Admin registration error:', err);
+      console.warn('Admin registration warning:', err);
       const msg = formatFirebaseAuthError(err, 'Account activation failed. Please try again.');
       setAuthError(msg);
       throw new Error(msg);
