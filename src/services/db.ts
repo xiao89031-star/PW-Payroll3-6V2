@@ -1435,6 +1435,94 @@ export async function updatePayrollRecord(
 
 const clientInFlightPayrollCreates = new Set<string>();
 
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+async function postAuthorizedPayrollApi<T>(
+  path: string,
+  body: Record<string, unknown>
+): Promise<T | null> {
+  let idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+  if (!idToken) return null;
+
+  let res: Response;
+  try {
+    res = await fetch(getApiUrl(path), {
+      method: 'POST',
+      headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401 && auth.currentUser) {
+      const refreshed = await auth.currentUser.getIdToken(true).catch(() => undefined);
+      if (refreshed) {
+        idToken = refreshed;
+        res = await fetch(getApiUrl(path), {
+          method: 'POST',
+          headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify(body),
+        });
+      }
+    }
+  } catch {
+    // Express API unreachable (e.g., static GitHub Pages without VITE_API_BASE_URL);
+    // fall back to authorized Firestore Client SDK transaction/write.
+    return null;
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      return null;
+    }
+    throw new Error(`Payroll request failed (${res.status}).`);
+  }
+
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || `Payroll request failed (${res.status}).`);
+  }
+  return data as T;
+}
+
+async function syncPayrollMonthTotalsInClientFirestore(monthId: string, nowIso: string): Promise<void> {
+  if (!monthId || isUnauthenticatedDemoMode()) return;
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'payrollRecords'), where('payrollMonth', '==', monthId))
+    );
+    let totalAmount = 0;
+    snap.forEach((d) => {
+      const data = d.data() as Partial<PayrollRecord>;
+      totalAmount += Number(data.netSalary || 0);
+    });
+    await setDoc(
+      doc(db, 'payrollMonths', monthId),
+      {
+        monthId,
+        totalEmployees: snap.size,
+        totalAmount: Math.round(totalAmount * 100) / 100,
+        updatedDate: nowIso,
+      },
+      { merge: true }
+    );
+  } catch {
+    // Non-blocking month summary sync
+  }
+}
+
 /**
  * Creates one or more NEW salary records for `monthId` with strict duplicate prevention
  * on (Employee ID + Payroll Month) at both backend and database levels.
@@ -1485,36 +1573,16 @@ export async function createPayrollRecordsAuthoritatively(
   }
 
   try {
-    let idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-    if (idToken) {
-      let res = await fetch(getApiUrl('/api/payroll/record/create'), {
-        method: 'POST',
-        headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          monthId: cleanMonth,
-          records: normalized,
-        }),
-      });
-      if (res.status === 401 && auth.currentUser) {
-        const refreshed = await auth.currentUser.getIdToken(true).catch(() => undefined);
-        if (refreshed) {
-          idToken = refreshed;
-          res = await fetch(getApiUrl('/api/payroll/record/create'), {
-            method: 'POST',
-            headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
-            body: JSON.stringify({
-              monthId: cleanMonth,
-              records: normalized,
-            }),
-          });
-        }
+    const apiRes = await postAuthorizedPayrollApi<{ records?: PayrollRecord[] }>(
+      '/api/payroll/record/create',
+      {
+        monthId: cleanMonth,
+        records: normalized,
       }
-      const data = await res.json();
-      if (!res.ok || !Array.isArray(data.records)) {
-        throw new Error(data.error || 'Failed to create salary record(s).');
-      }
+    );
 
-      const created = data.records as PayrollRecord[];
+    if (apiRes && Array.isArray(apiRes.records)) {
+      const created = apiRes.records;
       const allCached = getLocal<Record<string, PayrollRecord[]>>(STORAGE_KEYS.RECORDS, {});
       const monthList = allCached[cleanMonth] || [];
       for (const rec of created) {
@@ -1529,22 +1597,51 @@ export async function createPayrollRecordsAuthoritatively(
       return created;
     }
 
-    // Offline / ?demo_admin=1 preview fallback with strict duplicate protection
-    const allCached = getLocal<Record<string, PayrollRecord[]>>(STORAGE_KEYS.RECORDS, {});
-    const monthList = allCached[cleanMonth] || [];
-    const existingIds = new Set(
-      monthList.map((r) => String(r.employeeId || '').trim().toUpperCase())
-    );
-    const duplicates = normalized
-      .filter((r) => existingIds.has(r.employeeId.toUpperCase()))
-      .map((r) => r.employeeId);
+    // Static hosting (e.g. GitHub Pages) direct Firestore atomic transaction
+    if (!isUnauthenticatedDemoMode()) {
+      await runTransaction(db, async (tx) => {
+        const duplicateIds: string[] = [];
+        const targetRefs = normalized.map((rec) => ({
+          rec,
+          ref: doc(db, 'payrollRecords', rec.payrollRecordId),
+        }));
+        for (const item of targetRefs) {
+          const snap = await tx.get(item.ref);
+          if (snap.exists()) {
+            duplicateIds.push(item.rec.employeeId);
+          }
+        }
+        if (duplicateIds.length > 0) {
+          throw new Error(
+            `Duplicate payroll record rejected: Employee(s) ${duplicateIds.join(', ')} already have a salary record for ${cleanMonth}.`
+          );
+        }
+        for (const item of targetRefs) {
+          tx.set(item.ref, stripUndefinedDeep(item.rec));
+        }
+      });
 
-    if (duplicates.length > 0) {
-      throw new Error(
-        `Duplicate payroll record rejected: Employee(s) ${duplicates.join(', ')} already have a salary record for ${cleanMonth}.`
+      await syncPayrollMonthTotalsInClientFirestore(cleanMonth, nowIso);
+    } else {
+      // Offline / ?demo_admin=1 preview fallback with strict duplicate protection
+      const allCachedCheck = getLocal<Record<string, PayrollRecord[]>>(STORAGE_KEYS.RECORDS, {});
+      const monthListCheck = allCachedCheck[cleanMonth] || [];
+      const existingIds = new Set(
+        monthListCheck.map((r) => String(r.employeeId || '').trim().toUpperCase())
       );
+      const duplicates = normalized
+        .filter((r) => existingIds.has(r.employeeId.toUpperCase()))
+        .map((r) => r.employeeId);
+
+      if (duplicates.length > 0) {
+        throw new Error(
+          `Duplicate payroll record rejected: Employee(s) ${duplicates.join(', ')} already have a salary record for ${cleanMonth}.`
+        );
+      }
     }
 
+    const allCached = getLocal<Record<string, PayrollRecord[]>>(STORAGE_KEYS.RECORDS, {});
+    const monthList = allCached[cleanMonth] || [];
     const updatedMonthList = [...monthList, ...normalized];
     allCached[cleanMonth] = updatedMonthList;
     setLocal(STORAGE_KEYS.RECORDS, allCached);
@@ -1582,8 +1679,8 @@ export async function createPayrollRecordsAuthoritatively(
 
 /**
  * Authoritative payroll save & server-side recalculation.
- * Calls POST /api/payroll/record/save when signed in; falls back to local demo persistence
- * with identical lock enforcement & calculation logic in ?demo_admin=1 preview mode.
+ * Calls POST /api/payroll/record/save when Express backend is available;
+ * falls back to authorized Firestore SDK persistence on static hosting or ?demo_admin=1 preview.
  */
 export async function savePayrollRecordAuthoritatively(
   recordId: string,
@@ -1605,36 +1702,15 @@ export async function savePayrollRecordAuthoritatively(
   },
   adminEmail: string
 ): Promise<PayrollRecord> {
-  let idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-  if (idToken) {
-    let res = await fetch(getApiUrl('/api/payroll/record/save'), {
-      method: 'POST',
-      headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        recordId,
-        ...payload,
-      }),
-    });
-    if (res.status === 401 && auth.currentUser) {
-      const refreshed = await auth.currentUser.getIdToken(true).catch(() => undefined);
-      if (refreshed) {
-        idToken = refreshed;
-        res = await fetch(getApiUrl('/api/payroll/record/save'), {
-          method: 'POST',
-          headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            recordId,
-            ...payload,
-          }),
-        });
-      }
+  const apiRes = await postAuthorizedPayrollApi<{ record?: PayrollRecord }>(
+    '/api/payroll/record/save',
+    {
+      recordId,
+      ...payload,
     }
-    const data = await res.json();
-    if (!res.ok || !data.record) {
-      throw new Error(data.error || 'Failed to save salary breakdown.');
-    }
-
-    const saved = data.record as PayrollRecord;
+  );
+  if (apiRes?.record) {
+    const saved = apiRes.record;
     const allCached = getLocal<Record<string, PayrollRecord[]>>(STORAGE_KEYS.RECORDS, {});
     const mId = saved.payrollMonth;
     if (mId) {
@@ -1648,13 +1724,30 @@ export async function savePayrollRecordAuthoritatively(
     return saved;
   }
 
-  // Offline / ?demo_admin=1 preview fallback
+  // Static hosting (GitHub Pages) / ?demo_admin=1 fallback
   const nowIso = new Date().toISOString();
   const allCached = getLocal<Record<string, PayrollRecord[]>>(STORAGE_KEYS.RECORDS, {});
   const monthId = payload.payrollMonth || payload.baseRecord?.payrollMonth || '';
   const monthList = monthId ? allCached[monthId] || [] : [];
-  const existing =
+
+  let existing: PayrollRecord | undefined =
     monthList.find((r) => r.payrollRecordId === recordId || r.id === recordId) || payload.baseRecord;
+
+  if (!isUnauthenticatedDemoMode()) {
+    try {
+      const snap = await getDoc(doc(db, 'payrollRecords', recordId));
+      if (snap.exists()) {
+        const fsData = snap.data() as Omit<PayrollRecord, 'id'>;
+        existing = {
+          ...fsData,
+          id: snap.id,
+          payrollRecordId: fsData.payrollRecordId || snap.id,
+        };
+      }
+    } catch {
+      // Use cached/base record if read fails
+    }
+  }
 
   if (!existing) {
     throw new Error(`Payroll record '${recordId}' not found.`);
@@ -1724,11 +1817,18 @@ export async function savePayrollRecordAuthoritatively(
     updatedDate: nowIso,
   };
 
-  if (monthId) {
-    const idx = monthList.findIndex((r) => r.payrollRecordId === recordId || r.id === recordId);
-    if (idx >= 0) monthList[idx] = saved;
-    else monthList.push(saved);
-    allCached[monthId] = monthList;
+  if (!isUnauthenticatedDemoMode()) {
+    await setDoc(doc(db, 'payrollRecords', recordId), stripUndefinedDeep(saved));
+    await syncPayrollMonthTotalsInClientFirestore(saved.payrollMonth || monthId, nowIso);
+  }
+
+  const targetMonthId = saved.payrollMonth || monthId;
+  if (targetMonthId) {
+    const targetList = allCached[targetMonthId] || [];
+    const idx = targetList.findIndex((r) => r.payrollRecordId === recordId || r.id === recordId);
+    if (idx >= 0) targetList[idx] = saved;
+    else targetList.push(saved);
+    allCached[targetMonthId] = targetList;
     setLocal(STORAGE_KEYS.RECORDS, allCached);
   }
 
@@ -1751,29 +1851,12 @@ export async function unlockPayrollRecordAuthoritatively(
     throw new Error('Unlock reason is required.');
   }
 
-  let idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-  if (idToken) {
-    let res = await fetch(getApiUrl('/api/payroll/record/unlock'), {
-      method: 'POST',
-      headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ recordId, reason: cleanReason, baseRecord }),
-    });
-    if (res.status === 401 && auth.currentUser) {
-      const refreshed = await auth.currentUser.getIdToken(true).catch(() => undefined);
-      if (refreshed) {
-        idToken = refreshed;
-        res = await fetch(getApiUrl('/api/payroll/record/unlock'), {
-          method: 'POST',
-          headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ recordId, reason: cleanReason, baseRecord }),
-        });
-      }
-    }
-    const data = await res.json();
-    if (!res.ok || !data.record) {
-      throw new Error(data.error || 'Failed to unlock payroll record.');
-    }
-    const unlocked = data.record as PayrollRecord;
+  const apiRes = await postAuthorizedPayrollApi<{ record?: PayrollRecord }>(
+    '/api/payroll/record/unlock',
+    { recordId, reason: cleanReason, baseRecord }
+  );
+  if (apiRes?.record) {
+    const unlocked = apiRes.record;
     const allCached = getLocal<Record<string, PayrollRecord[]>>(STORAGE_KEYS.RECORDS, {});
     const mId = unlocked.payrollMonth;
     if (mId && allCached[mId]) {
@@ -1785,7 +1868,7 @@ export async function unlockPayrollRecordAuthoritatively(
     return unlocked;
   }
 
-  // Offline / ?demo_admin=1 fallback
+  // Static hosting (GitHub Pages) / ?demo_admin=1 fallback
   const nowIso = new Date().toISOString();
   const allCached = getLocal<Record<string, PayrollRecord[]>>(STORAGE_KEYS.RECORDS, {});
   let existing = baseRecord;
@@ -1798,6 +1881,24 @@ export async function unlockPayrollRecordAuthoritatively(
       break;
     }
   }
+
+  if (!isUnauthenticatedDemoMode()) {
+    try {
+      const snap = await getDoc(doc(db, 'payrollRecords', recordId));
+      if (snap.exists()) {
+        const fsData = snap.data() as Omit<PayrollRecord, 'id'>;
+        existing = {
+          ...fsData,
+          id: snap.id,
+          payrollRecordId: fsData.payrollRecordId || snap.id,
+        };
+        foundMonth = existing.payrollMonth || foundMonth;
+      }
+    } catch {
+      // Use cached/base record if read fails
+    }
+  }
+
   if (!existing) {
     throw new Error(`Payroll record '${recordId}' not found.`);
   }
@@ -1812,6 +1913,10 @@ export async function unlockPayrollRecordAuthoritatively(
     unlockReason: cleanReason,
     updatedDate: nowIso,
   };
+
+  if (!isUnauthenticatedDemoMode()) {
+    await setDoc(doc(db, 'payrollRecords', recordId), stripUndefinedDeep(unlocked));
+  }
 
   if (foundMonth) {
     allCached[foundMonth] = (allCached[foundMonth] || []).map((r) =>
