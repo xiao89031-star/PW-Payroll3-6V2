@@ -3,7 +3,7 @@ import { Language } from '../types';
 import { translations } from '../i18n/translations';
 import { getTelegramSettings } from '../services/db';
 import { auth } from '../firebase';
-import { getApiUrl } from '../utils/apiClient';
+import { buildAdminAuthHeaders, getApiUrl } from '../utils/apiClient';
 import { useAuth } from '../context/AuthContext';
 import { cleanTelegramUsername } from '../utils/telegramHelpers';
 import {
@@ -48,10 +48,7 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
 
   const getAuthHeaders = async (withJson = false): Promise<Record<string, string>> => {
     const idToken = await auth.currentUser?.getIdToken();
-    return {
-      ...(withJson ? { 'Content-Type': 'application/json' } : {}),
-      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-    };
+    return buildAdminAuthHeaders(idToken, withJson ? { 'Content-Type': 'application/json' } : undefined);
   };
 
   useEffect(() => {

@@ -20,7 +20,7 @@ import {
   Language,
 } from './types';
 import { translations } from './i18n/translations';
-import { getApiUrl } from './utils/apiClient';
+import { buildAdminAuthHeaders, getApiUrl } from './utils/apiClient';
 import { isAdminLoginPath } from './utils/cmsUrl';
 import { normalizeViteBasePath, stripBasePath } from './utils/basePath';
 import { calculatePayrollBreakdown, PAYROLL_KEYS } from './utils/payrollCalculator';
@@ -109,7 +109,7 @@ function CMSMain() {
         const idToken = await auth.currentUser?.getIdToken();
         if (!idToken) return false;
         const confRes = await fetch(getApiUrl(`/api/payroll/confirmations?monthId=${encodeURIComponent(monthId)}`), {
-          headers: { Authorization: `Bearer ${idToken}` },
+          headers: buildAdminAuthHeaders(idToken),
         });
         if (!confRes.ok) return false;
         const confData = await confRes.json();
@@ -178,10 +178,7 @@ function CMSMain() {
 
       const res = await fetch(getApiUrl('/api/payroll/sync'), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
+        headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           monthId,
           records: recordsToSync,

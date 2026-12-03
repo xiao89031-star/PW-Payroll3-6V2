@@ -32,7 +32,7 @@ import {
 } from '../utils/employeeSearch';
 import { useAuth } from '../context/AuthContext';
 import { auth } from '../firebase';
-import { getApiUrl } from '../utils/apiClient';
+import { buildAdminAuthHeaders, getApiUrl } from '../utils/apiClient';
 import { ExcelUploadModal } from './ExcelUploadModal';
 import { SalaryDetailDrawer } from './SalaryDetailDrawer';
 import { SendTelegramConfirmModal } from './SendTelegramConfirmModal';
@@ -360,10 +360,7 @@ export const PayrollManagement: React.FC<PayrollManagementProps> = ({
       const currentRec = records.find(r => r.payrollRecordId === recordId || r.id === recordId);
       const res = await fetch(getApiUrl('/api/telegram/send-salary'), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-        },
+        headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           monthId: selectedMonth.monthId,
           recordIds: [recordId],

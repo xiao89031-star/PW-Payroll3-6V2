@@ -18,7 +18,7 @@ import {
   validatePublicCmsUrlInput,
   CmsUrlProbeStatus,
 } from '../utils/cmsUrl';
-import { getApiUrl } from '../utils/apiClient';
+import { buildAdminAuthHeaders, getApiUrl } from '../utils/apiClient';
 import { useAuth } from '../context/AuthContext';
 import { auth, provisionAdminEmailPassword, sendAdminPasswordReset } from '../firebase';
 import {
@@ -157,7 +157,7 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
       if (auth.currentUser) {
         const idToken = await auth.currentUser.getIdToken();
         const res = await fetch(getApiUrl('/api/system/access-url'), {
-          headers: { Authorization: `Bearer ${idToken}` },
+          headers: buildAdminAuthHeaders(idToken),
         });
         if (res.ok) {
           const data = await res.json();
@@ -303,10 +303,7 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
       const idToken = await auth.currentUser.getIdToken();
       const res = await fetch(getApiUrl('/api/system/access-url'), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
+        headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ publicCmsUrl: targetPublicUrl || '' }),
       });
       const data = await res.json();

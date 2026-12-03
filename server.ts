@@ -166,7 +166,7 @@ app.use((req, res, next) => {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Firebase-Id-Token');
     }
   }
   if (req.method === 'OPTIONS') {
@@ -189,26 +189,60 @@ async function authenticateAdminRequest(req: Request): Promise<{
   permissions: string[];
   idToken?: string;
   isAuthorized: boolean;
+  reason?: string;
 }> {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return { uid: '', email: '', role: null, permissions: [], isAuthorized: false };
+  const customTokenHeader = req.headers['x-firebase-id-token'];
+  const customToken = Array.isArray(customTokenHeader)
+    ? customTokenHeader[0]?.trim()
+    : typeof customTokenHeader === 'string'
+    ? customTokenHeader.trim()
+    : '';
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+
+  const candidates: string[] = [];
+  if (customToken) candidates.push(customToken);
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer && bearer !== customToken) candidates.push(authHeader);
   }
 
-  try {
-    const authResult = await verifyAdminToken(authHeader);
+  if (candidates.length === 0) {
     return {
-      uid: authResult.uid,
-      email: authResult.email,
-      role: authResult.role,
-      permissions: authResult.permissions,
-      idToken: authResult.idToken,
-      isAuthorized: authResult.isAuthorized,
+      uid: '',
+      email: '',
+      role: null,
+      permissions: [],
+      isAuthorized: false,
+      reason: 'Missing Firebase authentication token header.',
     };
-  } catch (err: any) {
-    console.warn('[Auth] Token verification rejected:', sanitizeTelegramLog(err));
-    return { uid: '', email: '', role: null, permissions: [], isAuthorized: false };
   }
+
+  let lastReason = 'Invalid or expired Firebase ID token.';
+  for (const candidate of candidates) {
+    try {
+      const authResult = await verifyAdminToken(candidate);
+      return {
+        uid: authResult.uid,
+        email: authResult.email,
+        role: authResult.role,
+        permissions: authResult.permissions,
+        idToken: authResult.idToken,
+        isAuthorized: authResult.isAuthorized,
+      };
+    } catch (err: any) {
+      lastReason = sanitizeTelegramLog(err) || lastReason;
+      console.warn('[Auth] Token verification rejected:', lastReason);
+    }
+  }
+
+  return {
+    uid: '',
+    email: '',
+    role: null,
+    permissions: [],
+    isAuthorized: false,
+    reason: lastReason,
+  };
 }
 
 // In-memory tracker for active delivery keys to prevent concurrent double-sends
@@ -3060,7 +3094,11 @@ app.post('/api/payroll/record/save', async (req: Request, res: Response) => {
   try {
     const authResult = await authenticateAdminRequest(req);
     if (!authResult.isAuthorized || !authResult.idToken) {
-      res.status(401).json({ error: 'Unauthorized: Valid HR Admin authentication required.' });
+      res.status(401).json({
+        error: authResult.reason
+          ? `Unauthorized: ${authResult.reason}`
+          : 'Unauthorized: Valid HR Admin authentication required.',
+      });
       return;
     }
 
@@ -3313,7 +3351,11 @@ app.post('/api/payroll/record/create', async (req: Request, res: Response) => {
   try {
     const authResult = await authenticateAdminRequest(req);
     if (!authResult.isAuthorized || !authResult.idToken) {
-      res.status(401).json({ error: 'Unauthorized: Valid HR Admin authentication required.' });
+      res.status(401).json({
+        error: authResult.reason
+          ? `Unauthorized: ${authResult.reason}`
+          : 'Unauthorized: Valid HR Admin authentication required.',
+      });
       return;
     }
 
@@ -3369,7 +3411,11 @@ app.post('/api/payroll/record/unlock', async (req: Request, res: Response) => {
   try {
     const authResult = await authenticateAdminRequest(req);
     if (!authResult.isAuthorized || !authResult.idToken) {
-      res.status(401).json({ error: 'Unauthorized: Valid HR Admin authentication required.' });
+      res.status(401).json({
+        error: authResult.reason
+          ? `Unauthorized: ${authResult.reason}`
+          : 'Unauthorized: Valid HR Admin authentication required.',
+      });
       return;
     }
 
@@ -3547,7 +3593,9 @@ app.post('/api/telegram/send-salary', async (req: Request, res: Response) => {
   const authResult = await authenticateAdminRequest(req);
   if (!authResult.isAuthorized) {
     res.status(401).json({
-      error: 'Unauthorized: Valid Firebase ID Token or Admin Authorization required to dispatch salary messages.',
+      error: authResult.reason
+        ? `Unauthorized: ${authResult.reason}`
+        : 'Unauthorized: Valid Firebase ID Token or Admin Authorization required to dispatch salary messages.',
     });
     return;
   }

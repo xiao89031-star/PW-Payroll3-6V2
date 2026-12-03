@@ -4,7 +4,7 @@ import { translations } from '../i18n/translations';
 import { getTelegramBindingStatus } from '../utils/excelParser';
 import { getEffectiveMessageStatus } from '../utils/payrollDelivery';
 import { auth } from '../firebase';
-import { getApiUrl } from '../utils/apiClient';
+import { buildAdminAuthHeaders, getApiUrl } from '../utils/apiClient';
 import { useAuth } from '../context/AuthContext';
 import {
   Send,
@@ -87,7 +87,7 @@ export const SendTelegramConfirmModal: React.FC<SendTelegramConfirmModalProps> =
       try {
         const idToken = await auth.currentUser?.getIdToken();
         const res = await fetch(getApiUrl('/api/telegram/status'), {
-          headers: idToken ? { Authorization: `Bearer ${idToken}` } : {},
+          headers: buildAdminAuthHeaders(idToken),
         });
         const data = await res.json();
         if (cancelled) return;
@@ -113,10 +113,7 @@ export const SendTelegramConfirmModal: React.FC<SendTelegramConfirmModalProps> =
       const idToken = await auth.currentUser?.getIdToken();
       const res = await fetch(getApiUrl('/api/telegram/settings'), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-        },
+        headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ botToken: botTokenInput.trim(), adminEmail }),
       });
       const data = await res.json();
@@ -145,10 +142,7 @@ export const SendTelegramConfirmModal: React.FC<SendTelegramConfirmModalProps> =
       const idToken = await auth.currentUser?.getIdToken();
       const res = await fetch(getApiUrl('/api/telegram/send-salary'), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-        },
+        headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           monthId: month.monthId,
           adminEmail,
@@ -198,10 +192,7 @@ export const SendTelegramConfirmModal: React.FC<SendTelegramConfirmModalProps> =
       const idToken = await auth.currentUser?.getIdToken();
       const res = await fetch(getApiUrl('/api/telegram/send-salary'), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-        },
+        headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           monthId: month.monthId,
           adminEmail,

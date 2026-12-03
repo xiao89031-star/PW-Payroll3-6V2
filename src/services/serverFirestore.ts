@@ -260,7 +260,8 @@ export function writeServerEmployeesCache(employees: Employee[]): void {
  */
 export async function getAdminFromFirestore(
   email: string,
-  idToken: string
+  idToken: string,
+  uid?: string
 ): Promise<Admin | null> {
   const normalized = email.toLowerCase().trim();
   if (!normalized) return null;
@@ -275,8 +276,27 @@ export async function getAdminFromFirestore(
       const doc = await directRes.json();
       return parseFirestoreDoc<Admin>(doc);
     }
+    if (directRes.status !== 404) {
+      console.warn('[ServerFirestore] Direct admin lookup status:', directRes.status);
+    }
   } catch (err) {
     console.warn('[ServerFirestore] Direct admin lookup warning:', err);
+  }
+
+  // 1b. Direct UID lookup fallback (permitted by firestore.rules allow get)
+  if (uid) {
+    try {
+      const uidUrl = `${FIRESTORE_BASE_URL}/admins/${encodeURIComponent(uid)}`;
+      const uidRes = await fetch(uidUrl, {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (uidRes.ok) {
+        const doc = await uidRes.json();
+        return parseFirestoreDoc<Admin>(doc);
+      }
+    } catch (err) {
+      console.warn('[ServerFirestore] UID admin lookup warning:', err);
+    }
   }
 
   // 2. Fallback query for legacy underscore-keyed admin docs
@@ -352,7 +372,7 @@ export const DEFAULT_VIEWER_PERMISSIONS = [
   'audit_logs',
 ];
 
-export async function verifyAdminToken(authHeader?: string): Promise<{
+export async function verifyAdminToken(authHeaderOrToken?: string): Promise<{
   uid: string;
   email: string;
   role: AdminRoleValue;
@@ -360,11 +380,12 @@ export async function verifyAdminToken(authHeader?: string): Promise<{
   idToken: string;
   isAuthorized: boolean;
 }> {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    throw new Error('Unauthorized: Missing or malformed Authorization header. Expected Bearer <token>.');
+  const raw = typeof authHeaderOrToken === 'string' ? authHeaderOrToken.trim() : '';
+  if (!raw) {
+    throw new Error('Unauthorized: Missing authentication token.');
   }
 
-  const token = authHeader.split('Bearer ')[1].trim();
+  const token = raw.startsWith('Bearer ') ? raw.slice(7).trim() : raw;
   if (!token) {
     throw new Error('Unauthorized: Empty token provided.');
   }
@@ -389,7 +410,7 @@ export async function verifyAdminToken(authHeader?: string): Promise<{
       };
     }
 
-    const adminRecord = await getAdminFromFirestore(email, token);
+    const adminRecord = await getAdminFromFirestore(email, token, decoded.uid);
     if (!adminRecord) {
       throw new Error(`Forbidden: User '${email}' is not an authorized HR administrator.`);
     }

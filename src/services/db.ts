@@ -42,7 +42,7 @@ import {
   MessageStatus,
 } from '../types';
 import { getTelegramBindingStatus } from '../utils/excelParser';
-import { getApiUrl } from '../utils/apiClient';
+import { buildAdminAuthHeaders, getApiUrl } from '../utils/apiClient';
 import {
   buildPayrollAuditDiff,
   buildSyncedProfileUpdateForRecord,
@@ -1485,19 +1485,30 @@ export async function createPayrollRecordsAuthoritatively(
   }
 
   try {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+    let idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
     if (idToken) {
-      const res = await fetch(getApiUrl('/api/payroll/record/create'), {
+      let res = await fetch(getApiUrl('/api/payroll/record/create'), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
+        headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           monthId: cleanMonth,
           records: normalized,
         }),
       });
+      if (res.status === 401 && auth.currentUser) {
+        const refreshed = await auth.currentUser.getIdToken(true).catch(() => undefined);
+        if (refreshed) {
+          idToken = refreshed;
+          res = await fetch(getApiUrl('/api/payroll/record/create'), {
+            method: 'POST',
+            headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+              monthId: cleanMonth,
+              records: normalized,
+            }),
+          });
+        }
+      }
       const data = await res.json();
       if (!res.ok || !Array.isArray(data.records)) {
         throw new Error(data.error || 'Failed to create salary record(s).');
@@ -1594,19 +1605,30 @@ export async function savePayrollRecordAuthoritatively(
   },
   adminEmail: string
 ): Promise<PayrollRecord> {
-  const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+  let idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
   if (idToken) {
-    const res = await fetch(getApiUrl('/api/payroll/record/save'), {
+    let res = await fetch(getApiUrl('/api/payroll/record/save'), {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
+      headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         recordId,
         ...payload,
       }),
     });
+    if (res.status === 401 && auth.currentUser) {
+      const refreshed = await auth.currentUser.getIdToken(true).catch(() => undefined);
+      if (refreshed) {
+        idToken = refreshed;
+        res = await fetch(getApiUrl('/api/payroll/record/save'), {
+          method: 'POST',
+          headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            recordId,
+            ...payload,
+          }),
+        });
+      }
+    }
     const data = await res.json();
     if (!res.ok || !data.record) {
       throw new Error(data.error || 'Failed to save salary breakdown.');
@@ -1729,16 +1751,24 @@ export async function unlockPayrollRecordAuthoritatively(
     throw new Error('Unlock reason is required.');
   }
 
-  const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+  let idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
   if (idToken) {
-    const res = await fetch(getApiUrl('/api/payroll/record/unlock'), {
+    let res = await fetch(getApiUrl('/api/payroll/record/unlock'), {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
+      headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ recordId, reason: cleanReason, baseRecord }),
     });
+    if (res.status === 401 && auth.currentUser) {
+      const refreshed = await auth.currentUser.getIdToken(true).catch(() => undefined);
+      if (refreshed) {
+        idToken = refreshed;
+        res = await fetch(getApiUrl('/api/payroll/record/unlock'), {
+          method: 'POST',
+          headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ recordId, reason: cleanReason, baseRecord }),
+        });
+      }
+    }
     const data = await res.json();
     if (!res.ok || !data.record) {
       throw new Error(data.error || 'Failed to unlock payroll record.');
@@ -2490,19 +2520,27 @@ export function subscribeLeaveExpirationRuns(
 }
 
 async function postAuthorizedLeaveApi<T>(path: string, body: Record<string, unknown>): Promise<T | null> {
-  const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+  let idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
   if (!idToken) return null;
 
   let res: Response;
   try {
     res = await fetch(getApiUrl(path), {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
+      headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
     });
+    if (res.status === 401 && auth.currentUser) {
+      const refreshed = await auth.currentUser.getIdToken(true).catch(() => undefined);
+      if (refreshed) {
+        idToken = refreshed;
+        res = await fetch(getApiUrl(path), {
+          method: 'POST',
+          headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify(body),
+        });
+      }
+    }
   } catch {
     // Express API unreachable (e.g., static hosting); caller can perform authorized Firestore SDK write
     return null;

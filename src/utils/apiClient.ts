@@ -12,3 +12,21 @@ export function getApiUrl(path: string): string {
   if (!rawBase) return normalizedPath;
   return `${rawBase.replace(/\/+$/, '')}${normalizedPath}`;
 }
+
+/**
+ * Builds HTTP headers carrying the Firebase ID token in both `Authorization`
+ * and `X-Firebase-Id-Token` so reverse proxies that strip or overwrite `Authorization`
+ * (such as Cloud Run / AI Studio auth-bridge proxies) still forward the Firebase token intact.
+ */
+export function buildAdminAuthHeaders(
+  idToken?: string | null,
+  extraHeaders?: Record<string, string>
+): Record<string, string> {
+  const headers: Record<string, string> = { ...(extraHeaders || {}) };
+  const cleanToken = typeof idToken === 'string' ? idToken.trim() : '';
+  if (cleanToken) {
+    headers.Authorization = `Bearer ${cleanToken}`;
+    headers['X-Firebase-Id-Token'] = cleanToken;
+  }
+  return headers;
+}
