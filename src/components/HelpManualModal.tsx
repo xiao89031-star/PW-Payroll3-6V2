@@ -117,7 +117,7 @@ export const HelpManualModal: React.FC<HelpManualModalProps> = ({ language, onCl
               <span>Step 4: Managing Admin Access</span>
             </div>
             <p className="text-slate-600">
-              Only Google accounts on the <strong>Admin Allowlist</strong> can log in. Use the top right shield button to add additional HR team members. Unlisted accounts are locked out automatically.
+              Only email accounts provisioned by the Super Admin on the <strong>Admin Allowlist</strong> can log in with their assigned password. Use the top right shield button to add HR team members, assign initial passwords, or reset access. Unlisted accounts are locked out automatically.
             </p>
           </div>
         </div>

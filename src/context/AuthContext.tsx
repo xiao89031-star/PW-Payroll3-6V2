@@ -1,8 +1,6 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
   User,
-  GoogleAuthProvider,
-  signInWithPopup,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   sendEmailVerification,
@@ -29,23 +27,23 @@ export function formatFirebaseAuthError(err: unknown, fallback: string): string 
   const code = (err as any)?.code || '';
   const msg = err instanceof Error ? err.message : String(err || '');
   if (code === 'auth/operation-not-allowed') {
-    return `Email/Password sign-in is not enabled on Firebase project "${firebaseConfig.projectId}" yet. Please click "Sign in with Google" below, or enable Email/Password in Firebase Console → Authentication → Sign-in method.`;
+    return `邮箱密码登录尚未在 Firebase 项目 "${firebaseConfig.projectId}" 启用。请到 Firebase Console → Authentication → Sign-in method 开启 Email/Password。`;
   }
   if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-    return 'Invalid email address or password. If you are a new admin, switch to "Activate Account" first.';
+    return '邮箱或密码错误。请核对超级管理员为您分配的邮箱与密码，或点击「忘记密码？」通过邮件重置密码。';
   }
   if (code === 'auth/email-already-in-use') {
-    return 'An account with this email already exists. Please use Sign In or Reset Password.';
+    return '该邮箱已存在登录密码。请直接登录，或点击「忘记密码？」重置密码。';
   }
   if (code === 'auth/weak-password') {
-    return 'Password is too weak. Please use at least 8 characters.';
+    return '密码强度不足，请至少使用 8 位字符。';
   }
   if (code === 'auth/unauthorized-domain') {
     const host = typeof window !== 'undefined' ? window.location.hostname : '';
-    return `Domain "${host}" is not authorized for Firebase sign-in yet. Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains.`;
+    return `当前域名 "${host}" 尚未加入 Firebase 授权域名。请到 Firebase Console (${firebaseConfig.projectId}) → Authentication → Settings → Authorized domains 添加 "${host}"。`;
   }
   if (code === 'auth/too-many-requests') {
-    return 'Too many attempts. Please wait a few minutes and try again.';
+    return '尝试次数过多，请等待几分钟后再试。';
   }
   return msg || fallback;
 }
@@ -62,7 +60,6 @@ interface AuthContextType {
   isSuperAdmin: boolean;
   isViewer: boolean;
   isAdminChecking: boolean;
-  signInWithGoogle: () => Promise<void>;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   registerAdminAccount: (email: string, password: string, fullName?: string) => Promise<{ verificationSent: boolean }>;
   resendVerificationEmail: () => Promise<void>;
@@ -86,7 +83,6 @@ const AuthContext = createContext<AuthContextType>({
   isSuperAdmin: false,
   isViewer: false,
   isAdminChecking: false,
-  signInWithGoogle: async () => {},
   signInWithEmail: async () => {},
   registerAdminAccount: async () => ({ verificationSent: false }),
   resendVerificationEmail: async () => {},
@@ -219,7 +215,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         emailVerified: true,
         isAnonymous: false,
         tenantId: null,
-        providerData: [{ providerId: 'google.com', email: demoEmail }],
+        providerData: [{ providerId: 'password', email: demoEmail }],
       } as unknown as User;
       setUser(mockAdminUser);
       setIsAuthorized(true);
@@ -267,18 +263,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       unsubscribeAuth();
     };
   }, []);
-
-  const signInWithGoogle = async () => {
-    setAuthError(null);
-    try {
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: 'select_account' });
-      await signInWithPopup(auth, provider);
-    } catch (err: unknown) {
-      console.warn('Sign-in warning:', err);
-      setAuthError(formatFirebaseAuthError(err, 'Google sign-in failed. Please try again.'));
-    }
-  };
 
   const signInWithEmail = async (email: string, password: string) => {
     setAuthError(null);
@@ -401,7 +385,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isSuperAdmin,
         isViewer,
         isAdminChecking,
-        signInWithGoogle,
         signInWithEmail,
         registerAdminAccount,
         resendVerificationEmail,

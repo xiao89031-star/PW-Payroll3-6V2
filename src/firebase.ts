@@ -1,5 +1,12 @@
-import { initializeApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import { initializeApp, deleteApp } from 'firebase/app';
+import {
+  getAuth,
+  createUserWithEmailAndPassword,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  updateProfile,
+  signOut as fbSignOut,
+} from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
@@ -96,3 +103,58 @@ export async function testConnection(): Promise<boolean> {
     return true;
   }
 }
+
+export interface ProvisionAdminResult {
+  status: 'created' | 'already_exists';
+  verificationSent: boolean;
+}
+
+/**
+ * Creates a Firebase Email/Password credential for an admin using an isolated
+ * secondary FirebaseApp instance so the currently signed-in Super Admin is NOT signed out.
+ */
+export async function provisionAdminEmailPassword(
+  email: string,
+  password: string,
+  displayName?: string
+): Promise<ProvisionAdminResult> {
+  const cleanEmail = email.trim().toLowerCase();
+  const appName = `admin_provision_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const secondaryApp = initializeApp(firebaseConfig, appName);
+  const secondaryAuth = getAuth(secondaryApp);
+
+  try {
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, cleanEmail, password);
+    if (displayName && displayName.trim()) {
+      await updateProfile(cred.user, { displayName: displayName.trim() }).catch(() => {});
+    }
+    let verificationSent = false;
+    try {
+      await sendEmailVerification(cred.user);
+      verificationSent = true;
+    } catch (verifyErr) {
+      console.warn('Could not send verification email during admin provisioning:', verifyErr);
+    }
+    return { status: 'created', verificationSent };
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/email-already-in-use') {
+      return { status: 'already_exists', verificationSent: false };
+    }
+    if (code === 'auth/operation-not-allowed') {
+      throw new Error(
+        `邮箱密码登录尚未在 Firebase Console (${firebaseConfig.projectId}) 开启，请先启用 Email/Password 登录方式。`
+      );
+    }
+    throw err;
+  } finally {
+    await fbSignOut(secondaryAuth).catch(() => {});
+    await deleteApp(secondaryApp).catch(() => {});
+  }
+}
+
+export async function sendAdminPasswordReset(email: string): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  await sendPasswordResetEmail(auth, cleanEmail);
+}
+

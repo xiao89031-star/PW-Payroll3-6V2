@@ -20,7 +20,7 @@ import {
 } from '../utils/cmsUrl';
 import { getApiUrl } from '../utils/apiClient';
 import { useAuth } from '../context/AuthContext';
-import { auth } from '../firebase';
+import { auth, provisionAdminEmailPassword, sendAdminPasswordReset } from '../firebase';
 import {
   ShieldCheck,
   Plus,
@@ -38,6 +38,10 @@ import {
   Globe,
   Edit3,
   RefreshCw,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Wand2,
 } from 'lucide-react';
 
 interface AdminAllowlistModalProps {
@@ -57,11 +61,19 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
   const [loading, setLoading] = useState(true);
   const [newEmail, setNewEmail] = useState('');
   const [newName, setNewName] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
   const [newRole, setNewRole] = useState<AdminRoleValue>('hr_manager');
   const [newPermissions, setNewPermissions] = useState<string[]>(getDefaultPermissionsForRole('hr_manager'));
   const [submitting, setSubmitting] = useState(false);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<{ id: string; email: string } | null>(null);
+  const [issuedCredentials, setIssuedCredentials] = useState<{
+    email: string;
+    password: string;
+    verificationSent: boolean;
+  } | null>(null);
+  const [copiedCredentials, setCopiedCredentials] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -365,19 +377,71 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
     }
   };
 
+  const generateStrongPassword = () => {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%';
+    let generated = '';
+    const array = new Uint32Array(12);
+    if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+      window.crypto.getRandomValues(array);
+      for (let i = 0; i < 12; i++) {
+        generated += chars[array[i] % chars.length];
+      }
+    } else {
+      for (let i = 0; i < 12; i++) {
+        generated += chars[Math.floor(Math.random() * chars.length)];
+      }
+    }
+    setNewPassword(generated);
+    setShowNewPassword(true);
+  };
+
+  const handleCopyCredentials = async () => {
+    if (!issuedCredentials) return;
+    const loginLink = cmsLoginUrl || cmsAccessUrl || (typeof window !== 'undefined' ? window.location.origin : '');
+    const text =
+      language === 'zh'
+        ? `HR 薪资系统登录凭据\n登录地址: ${loginLink}\n登录邮箱: ${issuedCredentials.email}\n初始密码: ${issuedCredentials.password}\n说明: 首次登录前请先点击发往您邮箱的 Firebase 验证链接，再使用上述邮箱与密码登录。`
+        : `HR Salary CMS Login Credentials\nURL: ${loginLink}\nEmail: ${issuedCredentials.email}\nInitial Password: ${issuedCredentials.password}\nNote: Open the verification link sent to your email before your first sign-in.`;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const temp = document.createElement('textarea');
+        temp.value = text;
+        temp.style.position = 'fixed';
+        temp.style.opacity = '0';
+        document.body.appendChild(temp);
+        temp.select();
+        document.execCommand('copy');
+        document.body.removeChild(temp);
+      }
+      setCopiedCredentials(true);
+      setTimeout(() => setCopiedCredentials(false), 2000);
+    } catch {
+      setErrorMsg('Unable to copy credentials automatically.');
+    }
+  };
+
   const handleAddAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isSuperAdmin || !newEmail.trim()) return;
 
     const cleanEmail = newEmail.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setErrorMsg('Please enter a valid Google email address.');
+      setErrorMsg(language === 'zh' ? '请输入有效的管理员邮箱地址。' : 'Please enter a valid email address.');
+      return;
+    }
+
+    const trimmedPassword = newPassword.trim();
+    if (trimmedPassword && trimmedPassword.length < 8) {
+      setErrorMsg(language === 'zh' ? '初始登录密码至少需要 8 位字符。' : 'Assigned password must be at least 8 characters.');
       return;
     }
 
     setSubmitting(true);
     setErrorMsg(null);
     setNotice(null);
+    setIssuedCredentials(null);
     const assignedPerms =
       newRole === 'superadmin'
         ? getDefaultPermissionsForRole('superadmin')
@@ -386,6 +450,11 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
         : getDefaultPermissionsForRole('hr_manager');
 
     try {
+      let provisionOutcome: { status: 'created' | 'already_exists'; verificationSent: boolean } | null = null;
+      if (trimmedPassword && !isDemoMode) {
+        provisionOutcome = await provisionAdminEmailPassword(cleanEmail, trimmedPassword, newName.trim());
+      }
+
       if (isDemoMode) {
         const demoItem: Admin = {
           id: cleanEmail,
@@ -397,6 +466,9 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
           createdAt: new Date().toISOString(),
         };
         setAdmins((prev) => [...prev.filter((a) => a.email !== cleanEmail), demoItem]);
+        if (trimmedPassword) {
+          provisionOutcome = { status: 'created', verificationSent: true };
+        }
       } else {
         await addAdmin(
           {
@@ -409,24 +481,68 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
           actorEmail
         );
       }
+
+      if (provisionOutcome?.status === 'created') {
+        setIssuedCredentials({
+          email: cleanEmail,
+          password: trimmedPassword,
+          verificationSent: provisionOutcome.verificationSent,
+        });
+        setNotice(
+          language === 'zh'
+            ? `已添加管理员 ${cleanEmail} 并分配初始密码。请复制下方凭据发给该管理员，并提醒其查收邮箱验证链接。`
+            : `Added ${cleanEmail} and provisioned their initial password. Copy the credentials below for the admin.`
+        );
+      } else if (provisionOutcome?.status === 'already_exists') {
+        setNotice(
+          language === 'zh'
+            ? `已更新 ${cleanEmail} 的白名单权限。该邮箱已在登录系统中存在密码；如需更换密码，可点击下方列表的「重置密码」发送重置邮件。`
+            : `Updated allowlist access for ${cleanEmail}. This email already has a password account; click Reset Password in the list below if needed.`
+        );
+      } else {
+        setNotice(
+          language === 'zh'
+            ? `已将 ${cleanEmail} 加入管理员白名单。`
+            : `Added ${cleanEmail} (${
+                newRole === 'superadmin'
+                  ? 'Super Admin'
+                  : newRole === 'viewer'
+                  ? 'Viewer (Read-Only)'
+                  : 'HR Manager'
+              }) as Active Admin.`
+        );
+      }
+
       setNewEmail('');
       setNewName('');
+      setNewPassword('');
+      setShowNewPassword(false);
       setNewRole('hr_manager');
       setNewPermissions(getDefaultPermissionsForRole('hr_manager'));
-      setNotice(
-        `Added ${cleanEmail} (${
-          newRole === 'superadmin'
-            ? 'Super Admin'
-            : newRole === 'viewer'
-            ? 'Viewer (Read-Only)'
-            : 'HR Manager'
-        }) as Active Admin.`
-      );
     } catch (err: any) {
       console.error(err);
       setErrorMsg(err?.message || 'Failed to save admin to Firestore.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleSendPasswordResetForAdmin = async (email: string) => {
+    if (!isSuperAdmin || isDemoMode) return;
+    setErrorMsg(null);
+    setNotice(null);
+    setActionBusyId(email);
+    try {
+      await sendAdminPasswordReset(email);
+      setNotice(
+        language === 'zh'
+          ? `已向 ${email} 发送密码重置邮件（请提醒查收收件箱或垃圾邮件箱）。`
+          : `Sent password reset email to ${email}.`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || `Failed to send password reset email to ${email}.`);
+    } finally {
+      setActionBusyId(null);
     }
   };
 
@@ -882,6 +998,45 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                 </div>
               )}
 
+              {issuedCredentials && (
+                <div
+                  data-testid="issued-admin-credentials-card"
+                  className="bg-blue-50 border border-blue-300 rounded-xl p-3.5 text-xs space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-bold text-blue-950 flex items-center gap-1.5">
+                      <KeyRound className="w-4 h-4 text-blue-700" />
+                      <span>
+                        {language === 'zh' ? '新管理员登录凭据（请复制发给员工）' : 'Assigned Admin Login Credentials'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCopyCredentials}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-semibold text-[11px] transition"
+                    >
+                      {copiedCredentials ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedCredentials ? (language === 'zh' ? '已复制' : 'Copied') : (language === 'zh' ? '复制账号密码' : 'Copy Credentials')}</span>
+                    </button>
+                  </div>
+                  <div className="bg-white border border-blue-200 rounded-lg p-2.5 font-mono text-[11px] text-slate-800 space-y-1">
+                    <div>
+                      <span className="text-slate-500">{language === 'zh' ? '登录邮箱: ' : 'Email: '}</span>
+                      <span className="font-bold">{issuedCredentials.email}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">{language === 'zh' ? '初始密码: ' : 'Password: '}</span>
+                      <span className="font-bold">{issuedCredentials.password}</span>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-blue-900/90">
+                    {language === 'zh'
+                      ? '提示：系统已向该邮箱发送验证邮件。员工首次登录前请先打开邮箱点击验证链接，之后即可使用上述邮箱与密码登录。'
+                      : 'Note: A verification email has been sent. The admin must click the verification link in their inbox before their first sign-in.'}
+                  </p>
+                </div>
+              )}
+
               {/* In-Modal Delete Confirmation Bar (No browser window.confirm) */}
               {pendingDelete && (
                 <div
@@ -937,7 +1092,7 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                   </div>
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                      Full Name
+                      {language === 'zh' ? '姓名 (可选)' : 'Full Name'}
                     </label>
                     <input
                       type="text"
@@ -947,6 +1102,41 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                       data-testid="new-admin-name-input"
                       className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 bg-white"
                     />
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-semibold text-slate-600">
+                      {language === 'zh' ? '分配初始密码 (至少8位，留空则仅加入白名单)' : 'Assign Initial Password (min 8 chars, optional if account exists)'}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={generateStrongPassword}
+                      className="flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:text-blue-900"
+                    >
+                      <Wand2 className="w-3 h-3" />
+                      <span>{language === 'zh' ? '随机生成密码' : 'Generate Password'}</span>
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <input
+                      type={showNewPassword ? 'text' : 'password'}
+                      minLength={newPassword ? 8 : undefined}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder={language === 'zh' ? '输入或点击右上角随机生成初始密码' : 'Enter initial password or click Generate'}
+                      data-testid="new-admin-password-input"
+                      className="w-full px-3 py-1.5 pr-9 text-xs rounded-lg border border-slate-300 font-mono bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword((prev) => !prev)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                      aria-label={showNewPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showNewPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
                   </div>
                 </div>
 
@@ -976,7 +1166,7 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                     className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold shadow transition disabled:opacity-50"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    <span>{submitting ? 'Saving...' : 'Add Admin'}</span>
+                    <span>{submitting ? 'Saving...' : language === 'zh' ? '保存并分配' : 'Add Admin'}</span>
                   </button>
                 </div>
 
@@ -1094,6 +1284,20 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                               <option value="viewer">{t.viewer}</option>
                               <option value="superadmin">{t.superadmin}</option>
                             </select>
+
+                            {!isDemoMode && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleSendPasswordResetForAdmin(a.email)}
+                                data-testid={`reset-admin-password-${a.email}`}
+                                className="flex items-center gap-1 px-2 py-1 rounded border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 text-[11px] font-semibold transition disabled:opacity-50"
+                                title={language === 'zh' ? '发送重置密码邮件' : 'Send Password Reset Email'}
+                              >
+                                <KeyRound className="w-3 h-3" />
+                                <span>{language === 'zh' ? '重置密码' : 'Reset'}</span>
+                              </button>
+                            )}
 
                             <button
                               type="button"
