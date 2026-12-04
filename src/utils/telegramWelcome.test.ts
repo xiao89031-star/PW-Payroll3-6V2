@@ -7,6 +7,7 @@ import {
   buildWelcomeInlineKeyboard,
   buildSalaryInlineKeyboard,
   buildSalaryDetailInlineKeyboard,
+  CONFIRMED_SALARY_BUTTON_TEXT,
   buildCompactConfirmPromptText,
   buildConfirmSalarySuccessText,
   buildCompactConfirmPromptKeyboard,
@@ -559,29 +560,17 @@ test('Compact Salary Confirmation UX: prompt, Cancel, Final Confirm (summary & d
   assert.strictEqual(store.get('2026-11_EMP001')?.confirmationStatus, 'confirmed');
   assert.strictEqual(store.get('2026-11_EMP001')?.confirmedAt, '2026-11-13T10:00:00.000Z');
   assert.strictEqual(confirmationRecords.size, 1, 'Must create exactly ONE confirmation record');
-  assert.strictEqual(sentMessages.length, 3, 'Must send exactly ONE English Salary Confirmed Successfully message');
-  assert.strictEqual(
-    sentMessages[2].text,
-    [
-      '<b>Salary Confirmed Successfully</b>',
-      '',
-      'Your salary for 11-2026 has been successfully confirmed.',
-      '',
-      'Net Salary: $1,850.50',
-      '',
-      'Thank you!',
-    ].join('\n')
-  );
+  assert.strictEqual(sentMessages.length, 2, 'Must NOT send any additional confirmation success message');
   assert.strictEqual(deletedMessages.length, 2, 'Must remove temporary prompt message 702');
   assert.deepStrictEqual(deletedMessages[1], { chatId: '542109876', messageId: 702 });
 
-  // Original message 500 updated in-place to [Details, Confirmed Salary] + [Contact HR]
+  // Original message 500 updated in-place to [Details, ☑️ Confirmed Salary] + [Contact HR]
   assert.strictEqual(editedMarkups.length, 1);
   assert.strictEqual(editedMarkups[0].messageId, 500);
   assert.deepStrictEqual(editedMarkups[0].replyMarkup.inline_keyboard, [
     [
       { text: 'Details', callback_data: 'detail:2026-11_EMP001' },
-      { text: 'Confirmed Salary', callback_data: 'confirmed_done:2026-11_EMP001' },
+      { text: CONFIRMED_SALARY_BUTTON_TEXT, callback_data: 'confirmed_done:2026-11_EMP001' },
     ],
     [{ text: 'Contact HR', url: 'https://t.me/him_sreyneang' }],
   ]);
@@ -594,7 +583,7 @@ test('Compact Salary Confirmation UX: prompt, Cancel, Final Confirm (summary & d
     showAlert: true,
   });
 
-  // 4. Clicking Confirm or Confirmed Salary again shows English alert ONLY, zero new messages, zero edits
+  // 4. Clicking Confirm or ☑️ Confirmed Salary again shows English alert ONLY, zero new messages, zero edits
   await processTelegramUpdate(
     {
       update_id: 900004006,
@@ -632,7 +621,7 @@ test('Compact Salary Confirmation UX: prompt, Cancel, Final Confirm (summary & d
     text: 'This salary has already been confirmed.',
     showAlert: true,
   });
-  assert.strictEqual(sentMessages.length, 3, 'Already-confirmed clicks must NOT send any new message');
+  assert.strictEqual(sentMessages.length, 2, 'Already-confirmed clicks must NOT send any new message');
   assert.strictEqual(editedMarkups.length, 1, 'Already-confirmed clicks must NOT edit original message');
   assert.strictEqual(store.get('2026-11_EMP001')?.confirmedAt, '2026-11-13T10:00:00.000Z');
 });
@@ -762,7 +751,7 @@ test('Confirming from SALARY DETAILS STATEMENT preserves detail-only keyboard la
   assert.strictEqual(record.confirmationStatus, 'confirmed');
   assert.strictEqual(editedMarkups.length, 1);
   assert.deepStrictEqual(editedMarkups[0].replyMarkup.inline_keyboard, [
-    [{ text: 'Confirmed Salary', callback_data: 'confirmed_done:2026-11_EMP002' }],
+    [{ text: CONFIRMED_SALARY_BUTTON_TEXT, callback_data: 'confirmed_done:2026-11_EMP002' }],
     [{ text: 'Contact HR', url: 'https://t.me/him_sreyneang' }],
   ]);
 });
@@ -1137,10 +1126,10 @@ test('Telegram Salary Notification & Detail Scenarios 1-9: complete, no OT, day+
   assert.strictEqual(buildSalaryInlineKeyboard('2026-11_EMP101', null, false).inline_keyboard.length, 1);
   assert.strictEqual(buildSalaryDetailInlineKeyboard('2026-11_EMP101', { displayName: 'HR', telegramUsername: '', isEnabled: true }, false).inline_keyboard.length, 1);
 
-  // Scenario 9: Already confirmed salary shows Confirmed Salary & blocks duplicate confirmation
+  // Scenario 9: Already confirmed salary shows ☑️ Confirmed Salary & blocks duplicate confirmation
   const kbConfirmed = buildSalaryInlineKeyboard('2026-11_EMP101', hrContact, true);
   assert.deepStrictEqual(kbConfirmed.inline_keyboard[0][1], {
-    text: 'Confirmed Salary',
+    text: CONFIRMED_SALARY_BUTTON_TEXT,
     callback_data: 'confirmed_done:2026-11_EMP101',
   });
 });
@@ -1238,6 +1227,7 @@ test('Scenario 10: Two employees receive isolated private notifications & detail
       return { ok: true, result: { message_id: sentMessages.length + 10 } };
     },
     editMessageReplyMarkup: async () => ({ ok: true }),
+    deleteMessage: async () => ({ ok: true }),
   };
 
   // Employee A taps detail for their own record
@@ -1437,33 +1427,10 @@ test('MM-YYYY formatting across all Telegram messages and dual-entry English con
     },
   };
 
-  // 1. Tap detail button -> displays 12-2026 (no month name) and Khmer Confirm button
+  // 1. Tap confirm on main notification (501) -> opens English confirmation popup; status remains pending
   await processTelegramUpdate(
     {
       update_id: 920000001,
-      callback_query: {
-        id: 'cb_detail',
-        from: { id: 555666777 },
-        message: {
-          message_id: 501,
-          chat: { id: 555666777 },
-          reply_markup: buildSalaryInlineKeyboard(record.payrollRecordId, null, false),
-        },
-        data: 'detail:2026-12_EMP_DUAL',
-      },
-    },
-    'dummy-token',
-    deps
-  );
-  assert.strictEqual(sentMessages.length, 1);
-  assert.ok(sentMessages[0].text.includes('• Payroll Month: 12-2026'));
-  assert.ok(!sentMessages[0].text.includes('December 2026'));
-  assert.equal(/[\u1780-\u17FF]/.test(sentMessages[0].text), false);
-
-  // 2. Tap confirm on main notification -> opens English confirmation popup; status remains pending
-  await processTelegramUpdate(
-    {
-      update_id: 920000002,
       callback_query: {
         id: 'cb_main_confirm',
         from: { id: 555666777 },
@@ -1480,23 +1447,23 @@ test('MM-YYYY formatting across all Telegram messages and dual-entry English con
   );
   assert.strictEqual(record.confirmationStatus, 'pending');
   assert.strictEqual(confirmSaves, 0);
-  assert.strictEqual(sentMessages.length, 2);
-  assert.ok(sentMessages[1].text.includes('<b>Confirm Salary</b>'));
-  assert.ok(sentMessages[1].text.includes('Are you sure you want to confirm your salary for 12-2026?'));
-  assert.ok(sentMessages[1].text.includes('Net Salary: $100.00'));
-  assert.ok(sentMessages[1].text.includes('Please confirm only after reviewing your salary details.'));
-  assert.strictEqual(sentMessages[1].replyMarkup.inline_keyboard[0][0].text, 'Close');
-  assert.strictEqual(sentMessages[1].replyMarkup.inline_keyboard[0][1].text, 'Confirm');
+  assert.strictEqual(sentMessages.length, 1);
+  assert.ok(sentMessages[0].text.includes('<b>Confirm Salary</b>'));
+  assert.ok(sentMessages[0].text.includes('Are you sure you want to confirm your salary for 12-2026?'));
+  assert.ok(sentMessages[0].text.includes('Net Salary: $100.00'));
+  assert.ok(sentMessages[0].text.includes('Please confirm only after reviewing your salary details.'));
+  assert.strictEqual(sentMessages[0].replyMarkup.inline_keyboard[0][0].text, 'Close');
+  assert.strictEqual(sentMessages[0].replyMarkup.inline_keyboard[0][1].text, 'Confirm');
 
-  // 3. Tap Close -> closes popup, status stays pending, 0 confirmation saves
-  const cancelData = sentMessages[1].replyMarkup.inline_keyboard[0][0].callback_data;
+  // 2. Tap Close -> closes popup (701), status stays pending, 0 confirmation saves
+  const cancelData = sentMessages[0].replyMarkup.inline_keyboard[0][0].callback_data;
   await processTelegramUpdate(
     {
-      update_id: 920000003,
+      update_id: 920000002,
       callback_query: {
         id: 'cb_cancel_popup',
         from: { id: 555666777 },
-        message: { message_id: 702, chat: { id: 555666777 } },
+        message: { message_id: 701, chat: { id: 555666777 } },
         data: cancelData,
       },
     },
@@ -1506,9 +1473,34 @@ test('MM-YYYY formatting across all Telegram messages and dual-entry English con
   assert.strictEqual(record.confirmationStatus, 'pending');
   assert.strictEqual(confirmSaves, 0);
   assert.strictEqual(deletedMessages.length, 1);
-  assert.strictEqual(deletedMessages[0].msgId, 702);
+  assert.strictEqual(deletedMessages[0].msgId, 701);
 
-  // 4. Tap confirm from detail message -> opens same English confirmation popup
+  // 3. Tap detail button -> displays 12-2026 (no month name) and deletes original Summary message 501
+  await processTelegramUpdate(
+    {
+      update_id: 920000003,
+      callback_query: {
+        id: 'cb_detail',
+        from: { id: 555666777 },
+        message: {
+          message_id: 501,
+          chat: { id: 555666777 },
+          reply_markup: buildSalaryInlineKeyboard(record.payrollRecordId, null, false),
+        },
+        data: 'detail:2026-12_EMP_DUAL',
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  assert.strictEqual(sentMessages.length, 2);
+  assert.ok(sentMessages[1].text.includes('• Payroll Month: 12-2026'));
+  assert.ok(!sentMessages[1].text.includes('December 2026'));
+  assert.equal(/[\u1780-\u17FF]/.test(sentMessages[1].text), false);
+  assert.strictEqual(deletedMessages.length, 2);
+  assert.strictEqual(deletedMessages[1].msgId, 501);
+
+  // 4. Tap confirm from detail message (702) -> opens same English confirmation popup (703)
   await processTelegramUpdate(
     {
       update_id: 920000004,
@@ -1516,7 +1508,7 @@ test('MM-YYYY formatting across all Telegram messages and dual-entry English con
         id: 'cb_detail_confirm',
         from: { id: 555666777 },
         message: {
-          message_id: 701,
+          message_id: 702,
           chat: { id: 555666777 },
           reply_markup: buildSalaryDetailInlineKeyboard(record.payrollRecordId, null, false),
         },
@@ -1530,7 +1522,7 @@ test('MM-YYYY formatting across all Telegram messages and dual-entry English con
   assert.strictEqual(sentMessages[2].replyMarkup.inline_keyboard[0][0].text, 'Close');
   assert.strictEqual(sentMessages[2].replyMarkup.inline_keyboard[0][1].text, 'Confirm');
 
-  // 5. Tap final Confirm -> saves confirmation once, closes popup, updates detail message keyboard
+  // 5. Tap final Confirm -> saves confirmation once, closes popup (703), updates detail message keyboard (702) (no extra success message)
   const finalConfirmData = sentMessages[2].replyMarkup.inline_keyboard[0][1].callback_data;
   await processTelegramUpdate(
     {
@@ -1548,12 +1540,12 @@ test('MM-YYYY formatting across all Telegram messages and dual-entry English con
   assert.strictEqual(record.confirmationStatus, 'confirmed');
   assert.strictEqual(confirmSaves, 1);
   assert.ok(record.confirmedAt);
-  assert.strictEqual(deletedMessages.length, 2);
-  assert.strictEqual(editedMarkups.length, 2);
-  assert.strictEqual(editedMarkups[0].msgId, 501);
-  assert.deepStrictEqual(editedMarkups[0].replyMarkup, { inline_keyboard: [] });
-  assert.strictEqual(editedMarkups[1].msgId, 701);
-  assert.strictEqual(editedMarkups[1].replyMarkup.inline_keyboard[0][0].text, 'Confirmed Salary');
+  assert.strictEqual(sentMessages.length, 3, 'Must NOT send any additional confirmation success message');
+  assert.strictEqual(deletedMessages.length, 3);
+  assert.strictEqual(deletedMessages[2].msgId, 703);
+  assert.strictEqual(editedMarkups.length, 1);
+  assert.strictEqual(editedMarkups[0].msgId, 702);
+  assert.strictEqual(editedMarkups[0].replyMarkup.inline_keyboard[0][0].text, CONFIRMED_SALARY_BUTTON_TEXT);
 
   // 6. Repeat confirm attempt -> English alert and no duplicate confirmation save
   await processTelegramUpdate(
@@ -1616,7 +1608,7 @@ test('parseTelegramCallbackData strictly isolates every Telegram button action w
   });
 });
 
-test('Telegram Notification Summary Button Removal After Details (All 7 Scenarios + Exact Execution Order + Failure Preserves Buttons + Backend Restart)', async () => {
+test('Telegram Notification Summary Deletion After Details (Exact Execution Order + Failure Preserves Summary + Backend Restart)', async () => {
   const hrContact: HrContactSettings = {
     displayName: 'HR Support',
     telegramUsername: '@primeway_hr_team',
@@ -1719,7 +1711,7 @@ test('Telegram Notification Summary Button Removal After Details (All 7 Scenario
     [{ text: 'Contact HR', url: 'https://t.me/primeway_hr_team' }],
   ]);
 
-  // Failure Scenario: Details sending fails -> original 3 buttons MUST remain intact and error returned for retry
+  // Failure Scenario: Details sending fails -> original Notification Summary MUST remain intact and error returned for retry
   failNextSend = true;
   const failedDetailRes = await processTelegramUpdate(
     {
@@ -1737,7 +1729,8 @@ test('Telegram Notification Summary Button Removal After Details (All 7 Scenario
 
   assert.strictEqual(failedDetailRes, false, 'Failed Details send must return false');
   assert.strictEqual(sentMessages.length, 0, 'No Details message sent on failure');
-  assert.strictEqual(editedMarkups.length, 0, 'MUST NOT remove original buttons if Details sending fails');
+  assert.strictEqual(deletedMessages.length, 0, 'MUST NOT delete original Summary if Details sending fails');
+  assert.strictEqual(editedMarkups.length, 0, 'MUST NOT edit original buttons if Details sending fails');
   assert.strictEqual(
     claimed.has('950000000'),
     true,
@@ -1747,7 +1740,7 @@ test('Telegram Notification Summary Button Removal After Details (All 7 Scenario
   const failAns = callbackAnswers.find((c) => c.id === 'cb_detail_fail');
   assert.strictEqual(failAns?.showAlert, true, 'Failed Details send must return an error alert so employee can retry');
 
-  // Success Scenario: Employee clicks Details again (new update_id) -> claimUpdateId FIRST, THEN Full Salary Details sent, THEN editMessageReplyMarkup removes ALL 3 buttons on original message_id=900, THEN answerCallbackQuery
+  // Success Scenario: Employee clicks Details again -> claimUpdateId -> send Full Salary Details -> delete original Summary message_id=900 -> answerCallbackQuery
   callOrder.length = 0;
   const detailRes1 = await processTelegramUpdate(
     {
@@ -1766,23 +1759,20 @@ test('Telegram Notification Summary Button Removal After Details (All 7 Scenario
   assert.strictEqual(detailRes1, true);
   assert.deepStrictEqual(
     callOrder,
-    ['claimUpdateId:950000001', 'sendMessage', 'editMessageReplyMarkup:900', 'answerCallback:cb_indep_detail_1'],
-    'Exact sequence must be: atomic claimUpdateId -> send Full Salary Details -> remove original buttons via editMessageReplyMarkup -> answer callback query'
+    ['claimUpdateId:950000001', 'sendMessage', 'deleteMessage:900', 'answerCallback:cb_indep_detail_1'],
+    'Exact sequence must be: atomic claimUpdateId -> send Full Salary Details -> delete original Summary -> answer callback query'
   );
   assert.strictEqual(sentMessages.length, 1, 'Clicking Details must send ONLY the Full Salary Details message');
   assert.ok(sentMessages[0].text.includes('Prime Way – Full Salary Details'));
   assert.ok(!sentMessages[0].text.includes('<b>Confirm Salary</b>'), 'Must NOT send confirmation prompt on Details click');
 
-  // Verify ALL THREE buttons removed from the ORIGINAL Notification Summary message (chat_id=777111222, message_id=900)
-  assert.strictEqual(editedMarkups.length, 1, 'editMessageReplyMarkup must be called once on original message');
-  assert.deepStrictEqual(editedMarkups[0], {
+  // Verify ORIGINAL Notification Summary message (chat_id=777111222, message_id=900) was automatically deleted
+  assert.strictEqual(deletedMessages.length, 1, 'deleteMessage must be called once on original Notification Summary');
+  assert.deepStrictEqual(deletedMessages[0], {
     chatId: '777111222',
     messageId: 900,
-    replyMarkup: { inline_keyboard: [] },
   });
-
-  // Verify original Notification Summary message was NOT deleted and Confirm/Contact HR did NOT execute automatically
-  assert.strictEqual(deletedMessages.length, 0, 'Original Notification Summary message must remain visible (never deleted)');
+  assert.strictEqual(editedMarkups.length, 0);
   assert.strictEqual(atomicConfirmCalls, 0, 'Clicking Details must NEVER execute Confirm automatically');
   assert.strictEqual(saveConfirmCalls, 0, 'Clicking Details must NEVER create a confirmation record');
   assert.strictEqual(record.confirmationStatus, 'pending', 'Record must remain pending after viewing Details');
@@ -1839,10 +1829,11 @@ test('Telegram Notification Summary Button Removal After Details (All 7 Scenario
   assert.strictEqual(atomicConfirmCalls, 1, 'Manual final Confirm executes confirmation exactly once');
   assert.strictEqual(saveConfirmCalls, 1);
   assert.strictEqual(record.confirmationStatus, 'confirmed');
-  assert.strictEqual(deletedMessages.length, 1);
-  assert.strictEqual(editedMarkups.length, 2);
-  assert.strictEqual(editedMarkups[1].messageId, 1001);
-  assert.strictEqual(editedMarkups[1].replyMarkup.inline_keyboard[0][0].text, 'Confirmed Salary');
+  assert.strictEqual(sentMessages.length, 2, 'No additional confirmation success message should be sent');
+  assert.strictEqual(deletedMessages.length, 2);
+  assert.strictEqual(editedMarkups.length, 1);
+  assert.strictEqual(editedMarkups[0].messageId, 1001);
+  assert.strictEqual(editedMarkups[0].replyMarkup.inline_keyboard[0][0].text, CONFIRMED_SALARY_BUTTON_TEXT);
 
   // Duplicate Confirm attempt is cleanly blocked
   await processTelegramUpdate(
@@ -1865,7 +1856,7 @@ test('Telegram Notification Summary Button Removal After Details (All 7 Scenario
   assert.strictEqual(dupAns?.showAlert, true);
 });
 
-test('Telegram Details Hardening: missing message_id guard, transient edit retry, explicit failure metadata, and no button restoration after Confirm', async () => {
+test('Telegram Details Hardening: missing message_id guard, transient delete retry, permanent failure sync, and deleted Summary skipped on Confirm', async () => {
   resetTelegramRuntimeMemoryForTests();
 
   const hrContact: HrContactSettings = {
@@ -1899,12 +1890,13 @@ test('Telegram Details Hardening: missing message_id guard, transient edit retry
   const summaryKb = buildSalaryInlineKeyboard(record.payrollRecordId, hrContact, false);
   const claimedMeta: Array<{ id: string; command?: string }> = [];
   const editedCalls: Array<{ chatId: string; messageId: number; replyMarkup: any }> = [];
+  const deletedCalls: Array<{ chatId: string; messageId: number }> = [];
   const sentMsgs: Array<{ text: string; replyMarkup?: any; msgId?: number }> = [];
   let atomicConfirms = 0;
 
   let sendMode: 'missing_id' | 'ok' = 'missing_id';
-  let editMode: 'transient_then_ok' | 'permanent_400' | 'ok' = 'transient_then_ok';
-  let editAttempts = 0;
+  let deleteMode: 'transient_then_ok' | 'permanent_400' | 'ok' = 'transient_then_ok';
+  let deleteAttempts = 0;
   let nextMsgId = 2000;
 
   const deps: TelegramUpdateDeps = {
@@ -1925,17 +1917,20 @@ test('Telegram Details Hardening: missing message_id guard, transient edit retry
       return { ok: true, result: { message_id: msgId } };
     },
     editMessageReplyMarkup: async (_t, chatId, messageId, replyMarkup) => {
-      editAttempts++;
       editedCalls.push({ chatId, messageId, replyMarkup });
-      if (editMode === 'transient_then_ok' && editAttempts === 1) {
-        return { ok: false, error_code: 502, description: 'Bad Gateway' };
-      }
-      if (editMode === 'permanent_400') {
-        return { ok: false, error_code: 400, description: 'Bad Request: message to edit not found' };
-      }
       return { ok: true, result: { message_id: messageId, chat: { id: Number(chatId) } } };
     },
-    deleteMessage: async () => ({ ok: true }),
+    deleteMessage: async (_t, chatId, messageId) => {
+      deleteAttempts++;
+      deletedCalls.push({ chatId, messageId });
+      if (deleteMode === 'transient_then_ok' && deleteAttempts === 1) {
+        return { ok: false, error_code: 502, description: 'Bad Gateway' };
+      }
+      if (deleteMode === 'permanent_400') {
+        return { ok: false, error_code: 400, description: "Bad Request: message can't be deleted" };
+      }
+      return { ok: true };
+    },
     answerCallback: async () => ({ ok: true }),
     confirmSalaryAtomically: async () => {
       atomicConfirms++;
@@ -1944,7 +1939,7 @@ test('Telegram Details Hardening: missing message_id guard, transient edit retry
     },
   };
 
-  // 1. If Telegram returns ok=true WITHOUT a valid message_id, do NOT remove original buttons
+  // 1. If Telegram returns ok=true WITHOUT a valid message_id, do NOT delete original Summary
   const missingIdOk = await processTelegramUpdate(
     {
       update_id: 960000001,
@@ -1959,12 +1954,12 @@ test('Telegram Details Hardening: missing message_id guard, transient edit retry
     deps
   );
   assert.strictEqual(missingIdOk, false);
-  assert.strictEqual(editedCalls.length, 0, 'Must NOT remove buttons when sendMessage lacks valid message_id');
+  assert.strictEqual(deletedCalls.length, 0, 'Must NOT delete Summary when sendMessage lacks valid message_id');
 
-  // 2. Permanent 400 error on editMessageReplyMarkup is not retried and update_id was claimed atomically before sendMessage
+  // 2. Permanent 400 error on deleteMessage is not retried and update_id was claimed atomically before sendMessage
   sendMode = 'ok';
-  editMode = 'permanent_400';
-  editAttempts = 0;
+  deleteMode = 'permanent_400';
+  deleteAttempts = 0;
   const permFailOk = await processTelegramUpdate(
     {
       update_id: 960000002,
@@ -1979,7 +1974,7 @@ test('Telegram Details Hardening: missing message_id guard, transient edit retry
     deps
   );
   assert.strictEqual(permFailOk, true);
-  assert.strictEqual(editAttempts, 1, 'Permanent 400 error must not be retried');
+  assert.strictEqual(deleteAttempts, 1, 'Permanent 400 error must not be retried');
   assert.strictEqual(
     claimedMeta.find((c) => c.id === '960000002')?.command,
     'detail',
@@ -2003,10 +1998,10 @@ test('Telegram Details Hardening: missing message_id guard, transient edit retry
   const popupConfirmData = sentMsgs[sentMsgs.length - 1].replyMarkup.inline_keyboard[0][1].callback_data;
   assert.ok(popupConfirmData.startsWith('cf:1:1900:'));
 
-  // 4. Before answering popup, employee clicks Details on msg 1900 -> transient 502 retries once & succeeds!
-  editMode = 'transient_then_ok';
-  editAttempts = 0;
-  editedCalls.length = 0;
+  // 4. Before answering popup, employee clicks Details on msg 1900 -> transient 502 retries once & deletes 1900!
+  deleteMode = 'transient_then_ok';
+  deleteAttempts = 0;
+  deletedCalls.length = 0;
   const retryOk = await processTelegramUpdate(
     {
       update_id: 960000004,
@@ -2021,15 +2016,15 @@ test('Telegram Details Hardening: missing message_id guard, transient edit retry
     deps
   );
   assert.strictEqual(retryOk, true);
-  assert.strictEqual(editAttempts, 2, 'Transient 502 error should trigger exactly 1 retry');
-  assert.deepStrictEqual(editedCalls[1], {
+  assert.strictEqual(deleteAttempts, 2, 'Transient 502 error on deleteMessage should trigger exactly 1 retry');
+  assert.deepStrictEqual(deletedCalls[1], {
     chatId: '777222333',
     messageId: 1900,
-    replyMarkup: { inline_keyboard: [] },
   });
   assert.strictEqual(claimedMeta.find((c) => c.id === '960000004')?.command, 'detail');
 
-  // 5. Employee then clicks final Confirm on the earlier popup -> MUST NOT restore buttons onto msg 1900!
+  // 5. Employee then clicks final Confirm on the earlier popup -> MUST NOT edit deleted msg 1900,
+  //    and MUST synchronize existing Full Details (2003) and undeleted Summary (1901)!
   editedCalls.length = 0;
   await processTelegramUpdate(
     {
@@ -2046,9 +2041,19 @@ test('Telegram Details Hardening: missing message_id guard, transient edit retry
   );
   assert.strictEqual(atomicConfirms, 1);
   assert.strictEqual(
-    editedCalls.length,
-    0,
-    'Final Confirm from earlier popup must NOT restore buttons onto already-cleared Notification Summary msg 1900'
+    editedCalls.some((c) => c.messageId === 1900),
+    false,
+    'Final Confirm from earlier popup must NOT attempt to edit deleted Notification Summary msg 1900'
+  );
+  assert.strictEqual(
+    editedCalls.some((c) => c.messageId === 1901 && c.replyMarkup.inline_keyboard[0][1].text === CONFIRMED_SALARY_BUTTON_TEXT),
+    true,
+    'Undeleted Summary 1901 must be synchronized to ☑️ Confirmed Salary'
+  );
+  assert.strictEqual(
+    editedCalls.some((c) => c.messageId === 2003 && c.replyMarkup.inline_keyboard[0][0].text === CONFIRMED_SALARY_BUTTON_TEXT),
+    true,
+    'Existing Full Salary Details 2003 must be synchronized to ☑️ Confirmed Salary'
   );
 });
 
@@ -2162,14 +2167,13 @@ test('Telegram Details Deduplication (Tests A–E): exactly 1 message per valid 
     'Test A: atomic Firestore update_id claim must happen BEFORE sendMessage'
   );
 
-  // TEST E (Button Removal): All 3 original Notification Summary buttons removed; original message intact; no confirmation created
-  assert.strictEqual(editedMarkups.length, 1, 'Test E: editMessageReplyMarkup must be called once on original Summary');
-  assert.deepStrictEqual(editedMarkups[0], {
+  // TEST E (Summary Deletion): Original Notification Summary deleted after Full Details delivered; no confirmation created
+  assert.strictEqual(deletedMsgs.length, 1, 'Test E: deleteMessage must be called once on original Summary');
+  assert.deepStrictEqual(deletedMsgs[0], {
     chatId: '888444111',
     messageId: 5001,
-    replyMarkup: { inline_keyboard: [] },
   });
-  assert.strictEqual(deletedMsgs.length, 0, 'Test E: original Summary message must never be deleted');
+  assert.strictEqual(editedMarkups.length, 0, 'Test E: no editMessageReplyMarkup during Details');
   assert.strictEqual(atomicConfirmCalls, 0, 'Test E: Details click must never trigger Confirm');
 
   // TEST B (Duplicate Update): Process the exact same update_id twice (in-memory AND after simulated restart via Firestore) -> still only 1 message
@@ -2266,10 +2270,9 @@ test('Telegram Details Deduplication (Tests A–E): exactly 1 message per valid 
   const resD = await processTelegramUpdate(updateD, 'dummy-token', createDeps());
   assert.strictEqual(resD, true, 'Test D: new manual click on a new Summary message must NOT be blocked by earlier callbacks');
   assert.strictEqual(sentDetails.length, 4, 'Test D: new manual click sends exactly 1 new Full Salary Details message');
-  assert.deepStrictEqual(editedMarkups[editedMarkups.length - 1], {
+  assert.deepStrictEqual(deletedMsgs[deletedMsgs.length - 1], {
     chatId: '888444111',
     messageId: 5004,
-    replyMarkup: { inline_keyboard: [] },
   });
 });
 
@@ -2626,7 +2629,7 @@ test('PW Payroll English-Only Telegram Interface: zero Khmer across Welcome, Not
   );
   assert.deepStrictEqual(
     summaryKbConfirmed.inline_keyboard.flat().map((b) => b.text),
-    ['Details', 'Confirmed Salary', 'Contact HR']
+    ['Details', CONFIRMED_SALARY_BUTTON_TEXT, 'Contact HR']
   );
 
   // 3. Full Salary Details (pending & confirmed) & Buttons
@@ -2644,7 +2647,7 @@ test('PW Payroll English-Only Telegram Interface: zero Khmer across Welcome, Not
   );
   assert.deepStrictEqual(
     detailKbConfirmed.inline_keyboard.flat().map((b) => b.text),
-    ['Confirmed Salary', 'Contact HR']
+    [CONFIRMED_SALARY_BUTTON_TEXT, 'Contact HR']
   );
 
   // 4. Confirm Salary Prompt & Buttons
@@ -3018,11 +3021,10 @@ test('Telegram Salary Confirmation Flow (English Only): Full Details -> Confirm 
   assert.strictEqual(finalOk, true);
   assert.strictEqual(confirmSaveCount, 1);
   assert.strictEqual(record.confirmationStatus, 'confirmed');
-  assert.strictEqual(sent.length, 3);
-  assert.strictEqual(sent[2].text, buildConfirmSalarySuccessText(record));
+  assert.strictEqual(sent.length, 2, 'No additional success confirmation message should be sent');
   assert.ok(deletedMsgs.includes(promptMsgId));
   assert.strictEqual(editedMarkups[editedMarkups.length - 1].messageId, detailMsgId);
-  assert.strictEqual(editedMarkups[editedMarkups.length - 1].replyMarkup.inline_keyboard[0][0].text, 'Confirmed Salary');
+  assert.strictEqual(editedMarkups[editedMarkups.length - 1].replyMarkup.inline_keyboard[0][0].text, CONFIRMED_SALARY_BUTTON_TEXT);
 
   // Step 6: Try clicking Confirm again -> exact English already-confirmed alert, no duplicate save or message
   await processTelegramUpdate(
@@ -3039,7 +3041,7 @@ test('Telegram Salary Confirmation Flow (English Only): Full Details -> Confirm 
     deps
   );
   assert.strictEqual(confirmSaveCount, 1);
-  assert.strictEqual(sent.length, 3);
+  assert.strictEqual(sent.length, 2);
   assert.deepStrictEqual(alerts.find((a) => a.id === 'cb_s6_already'), {
     id: 'cb_s6_already',
     text: TELEGRAM_CONFIRM_MESSAGES.ALREADY_CONFIRMED,
@@ -3075,8 +3077,262 @@ test('Telegram Salary Confirmation Flow (English Only): Full Details -> Confirm 
   }
 });
 
+test('PW Payroll V2 Acceptance Suite: Summary deletion, synchronized ☑️ Confirmed Salary buttons, zero extra success message, edit-failure safety, and multi-month isolation', async () => {
+  resetTelegramRuntimeMemoryForTests();
 
+  const hrContact: HrContactSettings = {
+    displayName: 'Contact HR',
+    telegramUsername: '@primeway_hr_team',
+    isEnabled: true,
+  };
 
+  const records = new Map<string, PayrollRecord>([
+    [
+      '2026-11_EMP_ACC',
+      {
+        id: '2026-11_EMP_ACC',
+        payrollRecordId: '2026-11_EMP_ACC',
+        employeeId: 'EMP_ACC',
+        employeeName: 'Nita Sok',
+        position: 'Specialist',
+        payrollMonth: '2026-11',
+        telegramChatId: '333444555',
+        netSalary: 88,
+        salaryFields: { [PAYROLL_KEYS.BASIC_SALARY]: 88 },
+        messageStatus: 'sent',
+        telegramMessageId: 4001,
+        confirmationStatus: 'pending',
+        createdDate: '2026-11-25T00:00:00.000Z',
+        updatedDate: '2026-11-25T00:00:00.000Z',
+      },
+    ],
+    [
+      '2026-12_EMP_ACC',
+      {
+        id: '2026-12_EMP_ACC',
+        payrollRecordId: '2026-12_EMP_ACC',
+        employeeId: 'EMP_ACC',
+        employeeName: 'Nita Sok',
+        position: 'Specialist',
+        payrollMonth: '2026-12',
+        telegramChatId: '333444555',
+        netSalary: 94,
+        salaryFields: { [PAYROLL_KEYS.BASIC_SALARY]: 94 },
+        messageStatus: 'sent',
+        telegramMessageId: 4100,
+        confirmationStatus: 'pending',
+        createdDate: '2026-12-25T00:00:00.000Z',
+        updatedDate: '2026-12-25T00:00:00.000Z',
+      },
+    ],
+  ]);
 
+  const confirmations = new Map<string, { confirmationId: string; payrollRecordId: string; confirmedAt: string }>();
+  const claimed = new Set<string>();
+  const sent: Array<{ chatId: string; text: string; replyMarkup?: any; messageId: number }> = [];
+  const deleted: Array<{ chatId: string; messageId: number }> = [];
+  const edited: Array<{ chatId: string; messageId: number; replyMarkup: any }> = [];
+  const answers: Array<{ id: string; text?: string; showAlert?: boolean }> = [];
 
+  let failDelete = false;
+  let failEdit = false;
+  let nextMsgId = 4200;
 
+  const deps: TelegramUpdateDeps = {
+    getHrContact: async () => hrContact,
+    isUpdateProcessed: async (id) => claimed.has(String(id)),
+    claimUpdateId: async (id) => {
+      const k = String(id);
+      if (claimed.has(k)) return false;
+      claimed.add(k);
+      return true;
+    },
+    getPayrollRecord: async (id) => {
+      const r = records.get(id);
+      return r ? { ...r } : null;
+    },
+    confirmSalaryAtomically: async ({ recordId, chatId }) => {
+      const rec = records.get(recordId);
+      if (!rec) return { status: 'not_found' };
+      if (rec.telegramChatId !== chatId) return { status: 'unauthorized' };
+      const confKey = `conf_${recordId}`;
+      if (rec.confirmationStatus === 'confirmed' || confirmations.has(confKey)) {
+        return { status: 'already_confirmed', record: { ...rec } };
+      }
+      const now = '2026-12-26T08:00:00.000Z';
+      const updated: PayrollRecord = {
+        ...rec,
+        confirmationStatus: 'confirmed',
+        confirmedAt: now,
+        confirmedByChatId: chatId,
+      };
+      records.set(recordId, updated);
+      confirmations.set(confKey, { confirmationId: confKey, payrollRecordId: recordId, confirmedAt: now });
+      return { status: 'confirmed', record: updated };
+    },
+    sendMessage: async (_t, chatId, text, replyMarkup) => {
+      const messageId = ++nextMsgId;
+      sent.push({ chatId, text, replyMarkup, messageId });
+      return { ok: true, result: { message_id: messageId } };
+    },
+    deleteMessage: async (_t, chatId, messageId) => {
+      if (failDelete) {
+        return { ok: false, error_code: 400, description: "Bad Request: message can't be deleted" };
+      }
+      deleted.push({ chatId, messageId });
+      return { ok: true };
+    },
+    editMessageReplyMarkup: async (_t, chatId, messageId, replyMarkup) => {
+      if (failEdit) {
+        return { ok: false, error_code: 400, description: 'Bad Request: message is not editable' };
+      }
+      edited.push({ chatId, messageId, replyMarkup });
+      return { ok: true };
+    },
+    answerCallback: async (_t, id, text, showAlert) => {
+      answers.push({ id, text, showAlert });
+      return { ok: true };
+    },
+  };
+
+  // Scenario A: Both Summary (4100) and Details (4201) exist when deleteMessage fails -> confirming synchronizes BOTH buttons
+  failDelete = true;
+  const decSummaryKb = buildSalaryInlineKeyboard('2026-12_EMP_ACC', hrContact, false);
+  await processTelegramUpdate(
+    {
+      update_id: 998000001,
+      callback_query: {
+        id: 'cb_acc_det_keep',
+        from: { id: 333444555 },
+        message: { message_id: 4100, chat: { id: 333444555 }, reply_markup: decSummaryKb },
+        data: 'detail:2026-12_EMP_ACC',
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  failDelete = false;
+  assert.strictEqual(deleted.length, 0, 'Summary 4100 remained when delete failed');
+  const decDetailsMsg = sent[0];
+  assert.ok(decDetailsMsg.text.includes('<b>Net Salary: $94.00</b>'));
+
+  // Confirm from Full Details (4201)
+  await processTelegramUpdate(
+    {
+      update_id: 998000002,
+      callback_query: {
+        id: 'cb_acc_confirm_prompt',
+        from: { id: 333444555 },
+        message: { message_id: decDetailsMsg.messageId, chat: { id: 333444555 }, reply_markup: decDetailsMsg.replyMarkup },
+        data: 'confirm:2026-12_EMP_ACC',
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  const decFinalData = sent[1].replyMarkup.inline_keyboard[0][1].callback_data;
+  await processTelegramUpdate(
+    {
+      update_id: 998000003,
+      callback_query: {
+        id: 'cb_acc_confirm_final',
+        from: { id: 333444555 },
+        message: { message_id: sent[1].messageId, chat: { id: 333444555 } },
+        data: decFinalData,
+      },
+    },
+    'dummy-token',
+    deps
+  );
+
+  // Verify zero extra success message sent, Summary (4100) AND Details (4201) BOTH updated to ☑️ Confirmed Salary, other month untouched
+  assert.strictEqual(sent.some((m) => m.text.includes('Salary Confirmed Successfully')), false, 'Must NEVER send Salary Confirmed Successfully');
+  assert.strictEqual(confirmations.size, 1, 'Strictly one confirmation record in store');
+  assert.deepStrictEqual(
+    edited.find((e) => e.messageId === 4100)?.replyMarkup.inline_keyboard[0][1],
+    { text: CONFIRMED_SALARY_BUTTON_TEXT, callback_data: 'confirmed_done:2026-12_EMP_ACC' }
+  );
+  assert.deepStrictEqual(
+    edited.find((e) => e.messageId === decDetailsMsg.messageId)?.replyMarkup.inline_keyboard[0][0],
+    { text: CONFIRMED_SALARY_BUTTON_TEXT, callback_data: 'confirmed_done:2026-12_EMP_ACC' }
+  );
+  assert.strictEqual(records.get('2026-11_EMP_ACC')?.confirmationStatus, 'pending', 'Other payroll month must remain untouched');
+  assert.strictEqual(deleted.some((d) => d.messageId === 4001), false, 'Other payroll month message must remain untouched');
+
+  // Scenario B: Clicking ☑️ Confirmed Salary again triggers zero actions, zero records, zero messages, zero edits
+  const sentBeforeRepeat = sent.length;
+  const editedBeforeRepeat = edited.length;
+  await processTelegramUpdate(
+    {
+      update_id: 998000004,
+      callback_query: {
+        id: 'cb_acc_repeat_done',
+        from: { id: 333444555 },
+        message: { message_id: decDetailsMsg.messageId, chat: { id: 333444555 } },
+        data: 'confirmed_done:2026-12_EMP_ACC',
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  assert.strictEqual(confirmations.size, 1);
+  assert.strictEqual(sent.length, sentBeforeRepeat);
+  assert.strictEqual(edited.length, editedBeforeRepeat);
+  assert.strictEqual(answers.find((a) => a.id === 'cb_acc_repeat_done')?.text, TELEGRAM_CONFIRM_MESSAGES.ALREADY_CONFIRMED);
+
+  // Scenario C: Other month (2026-11_EMP_ACC) confirms when editMessageReplyMarkup fails -> still only 1 confirmation record, repeat click cannot confirm again
+  failEdit = true;
+  await processTelegramUpdate(
+    {
+      update_id: 998000005,
+      callback_query: {
+        id: 'cb_acc_nov_prompt',
+        from: { id: 333444555 },
+        message: {
+          message_id: 4001,
+          chat: { id: 333444555 },
+          reply_markup: buildSalaryInlineKeyboard('2026-11_EMP_ACC', hrContact, false),
+        },
+        data: 'confirm:2026-11_EMP_ACC',
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  const novFinalData = sent[sent.length - 1].replyMarkup.inline_keyboard[0][1].callback_data;
+  await processTelegramUpdate(
+    {
+      update_id: 998000006,
+      callback_query: {
+        id: 'cb_acc_nov_final',
+        from: { id: 333444555 },
+        message: { message_id: sent[sent.length - 1].messageId, chat: { id: 333444555 } },
+        data: novFinalData,
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  assert.strictEqual(records.get('2026-11_EMP_ACC')?.confirmationStatus, 'confirmed');
+  assert.strictEqual(confirmations.size, 2, 'Exactly one confirmation record per confirmed month');
+
+  // Even though Telegram button edit failed, clicking Confirm on 4001 again checks stored record and blocks duplicate confirmation
+  await processTelegramUpdate(
+    {
+      update_id: 998000007,
+      callback_query: {
+        id: 'cb_acc_nov_retry_after_edit_fail',
+        from: { id: 333444555 },
+        message: { message_id: 4001, chat: { id: 333444555 } },
+        data: 'confirm:2026-11_EMP_ACC',
+      },
+    },
+    'dummy-token',
+    deps
+  );
+  assert.strictEqual(confirmations.size, 2, 'Failed Telegram edit must never cause a second confirmation record');
+  assert.strictEqual(
+    answers.find((a) => a.id === 'cb_acc_nov_retry_after_edit_fail')?.text,
+    TELEGRAM_CONFIRM_MESSAGES.ALREADY_CONFIRMED
+  );
+});

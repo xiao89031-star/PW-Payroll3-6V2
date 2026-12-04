@@ -141,9 +141,11 @@ export function buildWelcomeInlineKeyboard(
   return { inline_keyboard: rows };
 }
 
+export const CONFIRMED_SALARY_BUTTON_TEXT = '☑️ Confirmed Salary';
+
 /**
  * Builds the 2-row Telegram inline keyboard for salary notifications:
- * Row 1: [Details] [Confirm / Confirmed Salary]
+ * Row 1: [Details] [Confirm / ☑️ Confirmed Salary]
  * Row 2: [Contact HR] -> https://t.me/<username> (hidden if HR contact is disabled or missing)
  */
 export function buildSalaryInlineKeyboard(
@@ -155,7 +157,7 @@ export function buildSalaryInlineKeyboard(
   const firstRow = [
     { text: 'Details', callback_data: `detail:${safeRecordId}` },
     isConfirmed
-      ? { text: 'Confirmed Salary', callback_data: `confirmed_done:${safeRecordId}` }
+      ? { text: CONFIRMED_SALARY_BUTTON_TEXT, callback_data: `confirmed_done:${safeRecordId}` }
       : { text: 'Confirm', callback_data: `confirm:${safeRecordId}` },
   ];
 
@@ -171,7 +173,7 @@ export function buildSalaryInlineKeyboard(
 
 /**
  * Builds the inline keyboard for Full Salary Details messages:
- * Row 1: [Confirm / Confirmed Salary]
+ * Row 1: [Confirm / ☑️ Confirmed Salary]
  * Row 2: [Contact HR] -> https://t.me/<username> (hidden if HR contact is disabled or missing)
  */
 export function buildSalaryDetailInlineKeyboard(
@@ -182,7 +184,7 @@ export function buildSalaryDetailInlineKeyboard(
   const safeRecordId = String(recordId || '').trim();
   const firstRow = [
     isConfirmed
-      ? { text: 'Confirmed Salary', callback_data: `confirmed_done:${safeRecordId}` }
+      ? { text: CONFIRMED_SALARY_BUTTON_TEXT, callback_data: `confirmed_done:${safeRecordId}` }
       : { text: 'Confirm', callback_data: `confirm:${safeRecordId}` },
   ];
 

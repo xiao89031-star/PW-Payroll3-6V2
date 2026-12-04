@@ -20,6 +20,7 @@ import {
   buildWelcomeInlineKeyboard,
   buildSalaryInlineKeyboard,
   buildSalaryDetailInlineKeyboard,
+  CONFIRMED_SALARY_BUTTON_TEXT,
   buildCompactConfirmPromptText,
   buildConfirmSalarySuccessText,
   buildCompactConfirmPromptKeyboard,
@@ -125,6 +126,7 @@ export {
   buildWelcomeInlineKeyboard,
   buildSalaryInlineKeyboard,
   buildSalaryDetailInlineKeyboard,
+  CONFIRMED_SALARY_BUTTON_TEXT,
   buildCompactConfirmPromptText,
   buildConfirmSalarySuccessText,
   buildCompactConfirmPromptKeyboard,
@@ -281,9 +283,198 @@ const pendingConfirmPrompts = new Map<
   { recordId: string; origMsgId?: number; hasDetailBtn: boolean; chatId: string }
 >();
 
-// Tracks original Notification Summary messages (`${chatId}:${messageId}`) whose 3 inline buttons
-// were removed after viewing Full Salary Details so no subsequent handler can ever restore them.
+// Tracks original Notification Summary messages (`${chatId}:${messageId}`) that were deleted or cleared
+// after viewing Full Salary Details so no subsequent handler can ever edit or restore them.
 const clearedSummaryMessageKeys = new Set<string>();
+
+interface TrackedSalaryMessages {
+  chatId: string;
+  summaryMessageIds: Set<number>;
+  detailMessageIds: Set<number>;
+  deletedSummaryMessageIds: Set<number>;
+}
+
+const isTestRuntime =
+  process.env.NODE_ENV === 'test' ||
+  Boolean(process.env.NODE_TEST_CONTEXT) ||
+  process.execArgv.includes('--test') ||
+  process.argv.some((arg) => /\.test\.(ts|js|mjs|cjs)$/i.test(arg));
+
+const TELEGRAM_MESSAGE_TRACKS_FILE = path.join(process.cwd(), '.data', 'telegram_message_tracks.json');
+const trackedSalaryMessagesByRecordId = new Map<string, TrackedSalaryMessages>();
+let trackedSalaryMessagesLoaded = false;
+
+function ensureTrackedSalaryMessagesLoaded(): void {
+  if (trackedSalaryMessagesLoaded || isTestRuntime) return;
+  trackedSalaryMessagesLoaded = true;
+  try {
+    if (!fs.existsSync(TELEGRAM_MESSAGE_TRACKS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(TELEGRAM_MESSAGE_TRACKS_FILE, 'utf-8'));
+    if (!raw || typeof raw !== 'object') return;
+    for (const [recordId, entry] of Object.entries<any>(raw)) {
+      if (!entry || typeof entry !== 'object' || !entry.chatId) continue;
+      const chatId = String(entry.chatId).trim();
+      const summaryMessageIds = new Set<number>(
+        Array.isArray(entry.summaryMessageIds) ? entry.summaryMessageIds.filter(isValidTelegramMessageId) : []
+      );
+      const detailMessageIds = new Set<number>(
+        Array.isArray(entry.detailMessageIds) ? entry.detailMessageIds.filter(isValidTelegramMessageId) : []
+      );
+      const deletedSummaryMessageIds = new Set<number>(
+        Array.isArray(entry.deletedSummaryMessageIds)
+          ? entry.deletedSummaryMessageIds.filter(isValidTelegramMessageId)
+          : []
+      );
+      for (const delId of deletedSummaryMessageIds) {
+        clearedSummaryMessageKeys.add(`${chatId}:${delId}`);
+        summaryMessageIds.delete(delId);
+      }
+      trackedSalaryMessagesByRecordId.set(recordId, {
+        chatId,
+        summaryMessageIds,
+        detailMessageIds,
+        deletedSummaryMessageIds,
+      });
+    }
+  } catch (err) {
+    console.warn('[Telegram] Could not load tracked salary message IDs:', sanitizeTelegramLog(err));
+  }
+}
+
+function persistTrackedSalaryMessages(): void {
+  if (isTestRuntime) return;
+  try {
+    const dir = path.dirname(TELEGRAM_MESSAGE_TRACKS_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const entries = Array.from(trackedSalaryMessagesByRecordId.entries()).slice(-500);
+    const serializable: Record<string, any> = {};
+    for (const [recordId, entry] of entries) {
+      serializable[recordId] = {
+        chatId: entry.chatId,
+        summaryMessageIds: Array.from(entry.summaryMessageIds),
+        detailMessageIds: Array.from(entry.detailMessageIds),
+        deletedSummaryMessageIds: Array.from(entry.deletedSummaryMessageIds),
+      };
+    }
+    fs.writeFileSync(TELEGRAM_MESSAGE_TRACKS_FILE, JSON.stringify(serializable, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('[Telegram] Could not persist tracked salary message IDs:', sanitizeTelegramLog(err));
+  }
+}
+
+function getOrCreateTrackedSalaryMessages(recordId: string, chatId: string): TrackedSalaryMessages {
+  ensureTrackedSalaryMessagesLoaded();
+  const cleanRecordId = String(recordId || '').trim();
+  const cleanChatId = String(chatId || '').trim();
+  const existing = trackedSalaryMessagesByRecordId.get(cleanRecordId);
+  if (existing && existing.chatId === cleanChatId) {
+    return existing;
+  }
+  const fresh: TrackedSalaryMessages = {
+    chatId: cleanChatId,
+    summaryMessageIds: new Set<number>(),
+    detailMessageIds: new Set<number>(),
+    deletedSummaryMessageIds: new Set<number>(),
+  };
+  trackedSalaryMessagesByRecordId.set(cleanRecordId, fresh);
+  return fresh;
+}
+
+function trackSalaryMessage(
+  recordId: string,
+  chatId: string,
+  kind: 'summary' | 'detail',
+  messageId?: number | null
+): void {
+  const numericId = Math.trunc(Number(messageId));
+  if (!recordId || !chatId || !isValidTelegramMessageId(numericId)) return;
+  const entry = getOrCreateTrackedSalaryMessages(recordId, chatId);
+  if (kind === 'summary') {
+    if (
+      !entry.deletedSummaryMessageIds.has(numericId) &&
+      !clearedSummaryMessageKeys.has(`${entry.chatId}:${numericId}`)
+    ) {
+      entry.summaryMessageIds.add(numericId);
+    }
+  } else {
+    entry.detailMessageIds.add(numericId);
+  }
+  persistTrackedSalaryMessages();
+}
+
+function markSummaryMessageDeleted(recordId: string, chatId: string, messageId: number): void {
+  const numericId = Math.trunc(Number(messageId));
+  if (!recordId || !chatId || !isValidTelegramMessageId(numericId)) return;
+  const entry = getOrCreateTrackedSalaryMessages(recordId, chatId);
+  entry.deletedSummaryMessageIds.add(numericId);
+  entry.summaryMessageIds.delete(numericId);
+  clearedSummaryMessageKeys.add(`${entry.chatId}:${numericId}`);
+  persistTrackedSalaryMessages();
+}
+
+function isSummaryMessageDeleted(recordId: string, chatId: string, messageId: number): boolean {
+  ensureTrackedSalaryMessagesLoaded();
+  const cleanChatId = String(chatId || '').trim();
+  const numericId = Math.trunc(Number(messageId));
+  if (clearedSummaryMessageKeys.has(`${cleanChatId}:${numericId}`)) {
+    return true;
+  }
+  const entry = trackedSalaryMessagesByRecordId.get(String(recordId || '').trim());
+  return Boolean(entry && entry.chatId === cleanChatId && entry.deletedSummaryMessageIds.has(numericId));
+}
+
+function getExistingSalaryMessagesForSync(params: {
+  recordId: string;
+  chatId: string;
+  record: PayrollRecord;
+  parsedOrigMsgId?: number;
+  parsedHasDetailBtn: boolean;
+}): Array<{ messageId: number; kind: 'summary' | 'detail' }> {
+  ensureTrackedSalaryMessagesLoaded();
+  const { recordId, chatId, record, parsedOrigMsgId, parsedHasDetailBtn } = params;
+  const cleanRecordId = String(recordId || '').trim();
+  const cleanChatId = String(chatId || '').trim();
+  const targetMap = new Map<number, 'summary' | 'detail'>();
+
+  const tracked = trackedSalaryMessagesByRecordId.get(cleanRecordId);
+  if (tracked && tracked.chatId === cleanChatId) {
+    for (const summaryId of tracked.summaryMessageIds) {
+      if (!isSummaryMessageDeleted(cleanRecordId, cleanChatId, summaryId)) {
+        targetMap.set(summaryId, 'summary');
+      }
+    }
+    for (const detailId of tracked.detailMessageIds) {
+      targetMap.set(detailId, 'detail');
+    }
+  }
+
+  const recordSummaryMsgId = Math.trunc(Number(record.telegramMessageId));
+  if (
+    (!tracked || tracked.chatId !== cleanChatId) &&
+    (!parsedOrigMsgId || parsedHasDetailBtn) &&
+    isValidTelegramMessageId(recordSummaryMsgId) &&
+    String(record.telegramChatId || '').trim() === cleanChatId &&
+    !isSummaryMessageDeleted(cleanRecordId, cleanChatId, recordSummaryMsgId) &&
+    !targetMap.has(recordSummaryMsgId)
+  ) {
+    targetMap.set(recordSummaryMsgId, 'summary');
+  }
+
+  if (parsedOrigMsgId && isValidTelegramMessageId(parsedOrigMsgId)) {
+    const cleanOrigMsgId = Math.trunc(Number(parsedOrigMsgId));
+    if (parsedHasDetailBtn) {
+      if (!isSummaryMessageDeleted(cleanRecordId, cleanChatId, cleanOrigMsgId)) {
+        targetMap.set(cleanOrigMsgId, 'summary');
+      }
+    } else {
+      targetMap.set(cleanOrigMsgId, 'detail');
+    }
+  }
+
+  return Array.from(targetMap.entries()).map(([messageId, kind]) => ({ messageId, kind }));
+}
 
 function maskTelegramChatId(chatId: string | number | undefined | null): string {
   const raw = String(chatId ?? '').trim();
@@ -568,15 +759,15 @@ type ClaimUpdateFn = (
  * 3. Atomically claim `update_id` in Firestore (/telegramUpdates/{updateId}) BEFORE calling Telegram sendMessage.
  *    If another worker/instance/retry already claimed this update_id, abort immediately without sending a duplicate.
  * 4. Send Full Salary Details once and verify Telegram returned ok=true AND a valid message_id.
- *    If delivery fails, keep all three original buttons intact so the employee can manually click again (new update_id).
- * 5. Only AFTER Full Salary Details succeeds, call Telegram Bot API editMessageReplyMarkup on the ORIGINAL
- *    Notification Summary message (callback_query.message.chat.id + callback_query.message.message_id)
- *    with { inline_keyboard: [] } to remove all three buttons while keeping its text unchanged.
- * 6. Verify Telegram's editMessageReplyMarkup response explicitly (retry once on transient errors, log
- *    privacy-safe result without salary/token/PII, never falsely report removal on failure).
- * 7. Record the cleared summary message key so no subsequent handler can restore its buttons.
- * 8. Answer the Telegram callback query.
- * Has zero access to confirmation, deletion, or dispute mutation helpers.
+ *    If delivery fails, keep the original Notification Summary message intact so the employee can manually click again.
+ * 5. Only AFTER Full Salary Details succeeds, automatically delete the ORIGINAL Notification Summary message
+ *    (callback_query.message.chat.id + callback_query.message.message_id) via Telegram deleteMessage.
+ *    Never deletes any other payroll month or unrelated message.
+ * 6. Retry once on transient failures; if deleted (or already gone), record deletion so later handlers never
+ *    attempt to edit the deleted Summary. If deletion fails while Summary remains, keep it tracked so both
+ *    Summary and Details Confirm buttons stay synchronized upon confirmation.
+ * 7. Answer the Telegram callback query.
+ * Has zero access to confirmation or dispute mutation helpers.
  */
 async function handleSalaryDetailsCallback(params: {
   botToken: string;
@@ -589,7 +780,7 @@ async function handleSalaryDetailsCallback(params: {
   safeAnswerCb: SafeAnswerCallbackFn;
   getEmployee: (employeeId: string) => Promise<Partial<Employee> | null>;
   sendMsg: typeof sendTelegramMessage;
-  editMsgReplyMarkup: typeof editTelegramMessageReplyMarkup;
+  deleteMsg: typeof deleteTelegramMessage;
   claimUpdate: ClaimUpdateFn;
 }): Promise<boolean> {
   const {
@@ -603,7 +794,7 @@ async function handleSalaryDetailsCallback(params: {
     safeAnswerCb,
     getEmployee,
     sendMsg,
-    editMsgReplyMarkup,
+    deleteMsg,
     claimUpdate,
   } = params;
 
@@ -663,7 +854,9 @@ async function handleSalaryDetailsCallback(params: {
       processedCallbackQueryIds.add(cbKey);
     }
 
-    // Step F & G: Only AFTER Full Salary Details succeeds, remove ALL THREE buttons from the ORIGINAL Notification Summary
+    trackSalaryMessage(record.payrollRecordId, chatId, 'detail', sentDetailsMsgId);
+
+    // Step F & G: Only AFTER Full Salary Details succeeds, delete the ORIGINAL Notification Summary message
     const origChatId = String(cbMessage?.chat?.id ?? chatId).trim();
     const rawOrigMsgId = Number(cbMessage?.message_id);
     const origMsgId =
@@ -671,51 +864,43 @@ async function handleSalaryDetailsCallback(params: {
 
     if (!origChatId || !origMsgId) {
       console.error(
-        `[Telegram] Cannot remove Notification Summary buttons: missing original message reference (chat=${maskedChat}, details_message_id=${sentDetailsMsgId})`
+        `[Telegram] Cannot delete Notification Summary: missing original message reference (chat=${maskedChat}, details_message_id=${sentDetailsMsgId})`
       );
     } else if (origMsgId === sentDetailsMsgId) {
       console.error(
-        `[Telegram] Refusing to call editMessageReplyMarkup on newly sent details message_id=${sentDetailsMsgId} (chat=${maskedChat})`
+        `[Telegram] Refusing to call deleteMessage on newly sent details message_id=${sentDetailsMsgId} (chat=${maskedChat})`
       );
     } else {
-      const attemptRemoveMarkup = () =>
-        editMsgReplyMarkup(botToken, origChatId, origMsgId, {
-          inline_keyboard: [],
-        }).catch((err) => ({
+      trackSalaryMessage(record.payrollRecordId, origChatId, 'summary', origMsgId);
+
+      const attemptDeleteSummary = () =>
+        deleteMsg(botToken, origChatId, origMsgId).catch((err) => ({
           ok: false as const,
           description: sanitizeTelegramLog(err),
           error_code: undefined as number | undefined,
         }));
 
-      let editRes = await attemptRemoveMarkup();
-      // Retry once on transient network / 5xx / 429 failure (skip retry for permanent 400 errors)
+      let deleteRes = await attemptDeleteSummary();
+      // Retry once on transient network / 5xx / 429 failure (skip retry for permanent 4xx client errors)
       const isPermanentClientError =
-        typeof editRes.error_code === 'number' &&
-        editRes.error_code >= 400 &&
-        editRes.error_code < 500 &&
-        editRes.error_code !== 429;
-      if (!editRes.ok && !isPermanentClientError) {
+        typeof deleteRes?.error_code === 'number' &&
+        deleteRes.error_code >= 400 &&
+        deleteRes.error_code < 500 &&
+        deleteRes.error_code !== 429;
+      if (!deleteRes?.ok && !isPermanentClientError) {
         await new Promise((r) => setTimeout(r, 250));
-        editRes = await attemptRemoveMarkup();
+        deleteRes = await attemptDeleteSummary();
       }
 
-      if (editRes.ok) {
-        const remainingButtons = editRes.result?.reply_markup?.inline_keyboard;
-        const confirmedEmpty = !Array.isArray(remainingButtons) || remainingButtons.length === 0;
-        if (confirmedEmpty) {
-          clearedSummaryMessageKeys.add(`${origChatId}:${origMsgId}`);
-          console.log(
-            `[Telegram] Removed Notification Summary inline buttons via editMessageReplyMarkup (chat=${maskTelegramChatId(origChatId)}, original_message_id=${origMsgId}, details_message_id=${sentDetailsMsgId}, status=ok)`
-          );
-        } else {
-          console.error(
-            `[Telegram] editMessageReplyMarkup returned ok but inline_keyboard was not empty (chat=${maskTelegramChatId(origChatId)}, original_message_id=${origMsgId})`
-          );
-        }
+      if (deleteRes?.ok || /message to delete not found/i.test(String(deleteRes?.description || ''))) {
+        markSummaryMessageDeleted(record.payrollRecordId, origChatId, origMsgId);
+        console.log(
+          `[Telegram] Deleted Notification Summary after Full Salary Details delivery (chat=${maskTelegramChatId(origChatId)}, original_message_id=${origMsgId}, details_message_id=${sentDetailsMsgId}, status=ok)`
+        );
       } else {
         console.error(
-          `[Telegram] Failed to remove Notification Summary inline buttons via editMessageReplyMarkup (chat=${maskTelegramChatId(origChatId)}, original_message_id=${origMsgId}, error_code=${editRes.error_code ?? 'unknown'}):`,
-          sanitizeTelegramLog(editRes.description)
+          `[Telegram] Failed to delete Notification Summary after Details delivery (chat=${maskTelegramChatId(origChatId)}, original_message_id=${origMsgId}, error_code=${deleteRes?.error_code ?? 'unknown'}):`,
+          sanitizeTelegramLog(deleteRes?.description)
         );
       }
     }
@@ -887,6 +1072,10 @@ async function handleSalaryConfirmPromptCallback(params: {
       )
     : true;
 
+  if (origMsgId && isValidTelegramMessageId(origMsgId)) {
+    trackSalaryMessage(record.payrollRecordId, chatId, hasDetailBtn ? 'summary' : 'detail', origMsgId);
+  }
+
   const confirmPromptMsg = buildCompactConfirmPromptText(record);
   let fallbackTokens: { confirmCallbackData?: string; cancelCallbackData?: string } | undefined;
 
@@ -957,7 +1146,8 @@ async function handleSalaryConfirmCancelCallback(params: {
 /**
  * Isolated Button 2 Handler (Step 2): Final Confirm.
  * Atomically saves confirmation once, prevents duplicates, deletes temporary prompt,
- * and updates the original salary message button to Confirmed Salary.
+ * and synchronizes existing Summary & Full Details message buttons to ☑️ Confirmed Salary
+ * without sending any additional confirmation success message.
  */
 async function handleSalaryConfirmFinalCallback(params: {
   botToken: string;
@@ -970,7 +1160,6 @@ async function handleSalaryConfirmFinalCallback(params: {
   promptTokenToDelete: string | null;
   updateId?: any;
   safeAnswerCb: SafeAnswerCallbackFn;
-  sendMsg: typeof sendTelegramMessage;
   confirmAtomically: NonNullable<TelegramUpdateDeps['confirmSalaryAtomically']>;
   saveConfirmation?: TelegramUpdateDeps['recordConfirmationFn'];
   deleteMsg: typeof deleteTelegramMessage;
@@ -988,7 +1177,6 @@ async function handleSalaryConfirmFinalCallback(params: {
     promptTokenToDelete,
     updateId,
     safeAnswerCb,
-    sendMsg,
     confirmAtomically,
     saveConfirmation,
     deleteMsg,
@@ -1057,28 +1245,49 @@ async function handleSalaryConfirmFinalCallback(params: {
       await deleteMsg(botToken, chatId, cbMessageId).catch(() => {});
     }
 
-    // Update original salary message button from Confirm -> Confirmed Salary
-    // Never restore buttons onto a Notification Summary message whose buttons were already removed after viewing Details.
-    if (parsedOrigMsgId && parsedOrigMsgId > 0) {
-      const summaryKey = `${chatId}:${parsedOrigMsgId}`;
-      if (parsedHasDetailBtn && clearedSummaryMessageKeys.has(summaryKey)) {
-        console.log(
-          `[Telegram] Preserving removed buttons on cleared Notification Summary (chat=${maskTelegramChatId(chatId)}, message_id=${parsedOrigMsgId})`
-        );
-      } else {
-        const updatedKeyboard = parsedHasDetailBtn
+    // Synchronize Confirm -> ☑️ Confirmed Salary on all existing non-deleted messages
+    // (both Notification Summary and Full Salary Details when both exist).
+    const syncTargets = getExistingSalaryMessagesForSync({
+      recordId: record.payrollRecordId,
+      chatId,
+      record: result.record || record,
+      parsedOrigMsgId,
+      parsedHasDetailBtn,
+    });
+
+    for (const target of syncTargets) {
+      const updatedKeyboard =
+        target.kind === 'summary'
           ? buildSalaryInlineKeyboard(record.payrollRecordId, hrContact, true)
           : buildSalaryDetailInlineKeyboard(record.payrollRecordId, hrContact, true);
-        await editMsgReplyMarkup(botToken, chatId, parsedOrigMsgId, updatedKeyboard).catch(() => {});
+
+      const attemptEditMarkup = () =>
+        editMsgReplyMarkup(botToken, chatId, target.messageId, updatedKeyboard).catch((err) => ({
+          ok: false as const,
+          description: sanitizeTelegramLog(err),
+          error_code: undefined as number | undefined,
+        }));
+
+      let editRes = await attemptEditMarkup();
+      const isPermanentClientError =
+        typeof editRes?.error_code === 'number' &&
+        editRes.error_code >= 400 &&
+        editRes.error_code < 500 &&
+        editRes.error_code !== 429;
+      if (!editRes?.ok && !isPermanentClientError) {
+        await new Promise((r) => setTimeout(r, 250));
+        editRes = await attemptEditMarkup();
+      }
+      if (!editRes?.ok) {
+        console.warn(
+          `[Telegram] Could not update Confirm button on ${target.kind} message_id=${target.messageId} (chat=${maskTelegramChatId(chatId)}):`,
+          sanitizeTelegramLog(editRes?.description)
+        );
       }
     }
 
-    // Send English confirmation success message
-    const successMsg = buildConfirmSalarySuccessText(result.record || record);
-    await sendMsg(botToken, chatId, successMsg, undefined, 'HTML').catch((err) => {
-      console.warn('[Telegram] Failed to send confirmation success message:', sanitizeTelegramLog(err));
-    });
-
+    // Do NOT send any additional confirmation success message after confirming;
+    // the updated ☑️ Confirmed Salary button + existing Full Salary Details / Summary remain clean.
     await claimUpdateAfterSuccess(updateId, { chatId, command: 'confirm_final_success' }, claimUpdate);
     return true;
   } finally {
@@ -1193,8 +1402,17 @@ async function handleTelegramUpdateInternal(
         return true;
       }
 
-      // ACTION: Already confirmed button click handler
+      // ACTION: Already confirmed button click handler (authoritatively verify against stored record)
       if (parsed.kind === 'confirmed_done') {
+        const recId = parsed.recordId?.trim();
+        if (recId) {
+          const currentRec = await getRecord(recId).catch(() => null);
+          if (currentRec && currentRec.telegramChatId && String(currentRec.telegramChatId).trim() !== chatId) {
+            await safeAnswerCb(TELEGRAM_CONFIRM_MESSAGES.UNAUTHORIZED, true);
+            await claimUpdateAfterSuccess(updateId, { chatId, command: 'security_denied' }, claimUpdate);
+            return true;
+          }
+        }
         await safeAnswerCb(TELEGRAM_CONFIRM_MESSAGES.ALREADY_CONFIRMED, true);
         await claimUpdateAfterSuccess(updateId, { chatId, command: 'confirmed_done' }, claimUpdate);
         return true;
@@ -1281,7 +1499,7 @@ async function handleTelegramUpdateInternal(
             safeAnswerCb,
             getEmployee,
             sendMsg,
-            editMsgReplyMarkup,
+            deleteMsg,
             claimUpdate,
           });
 
@@ -1323,7 +1541,6 @@ async function handleTelegramUpdateInternal(
             promptTokenToDelete,
             updateId,
             safeAnswerCb,
-            sendMsg,
             confirmAtomically,
             saveConfirmation,
             deleteMsg,
@@ -3867,6 +4084,7 @@ app.post('/api/telegram/send-salary', async (req: Request, res: Response) => {
         // Save result to Firestore via authenticated REST API ONLY after Telegram confirms delivery
         if (sendRes.ok && isValidTelegramMessageId(sendRes.result?.message_id)) {
           sentCount++;
+          trackSalaryMessage(rec.payrollRecordId, registeredChatId, 'summary', sendRes.result.message_id);
           const nowIso = new Date().toISOString();
           await updateDeliveryStatusInFirestore(rec.payrollRecordId, 'sent', registeredChatId, sendRes.result.message_id, undefined, idToken);
           await saveMessageLogToFirestore(
@@ -5436,12 +5654,6 @@ export async function runTelegramPollerTick(
 let consecutivePollerErrors = 0;
 let nextAllowedPollTime = 0;
 
-const isTestRuntime =
-  process.env.NODE_ENV === 'test' ||
-  Boolean(process.env.NODE_TEST_CONTEXT) ||
-  process.execArgv.includes('--test') ||
-  process.argv.some((arg) => /\.test\.(ts|js|mjs|cjs)$/i.test(arg));
-
 /**
  * Test-only helper to simulate a clean backend restart by clearing in-memory Telegram runtime maps.
  * Strictly a no-op outside test runtimes.
@@ -5458,6 +5670,7 @@ export function resetTelegramRuntimeMemoryForTests(): void {
   inFlightConfirmRecordIds.clear();
   pendingConfirmPrompts.clear();
   clearedSummaryMessageKeys.clear();
+  trackedSalaryMessagesByRecordId.clear();
   for (const key of Object.keys(pendingDisputes)) {
     delete pendingDisputes[key];
   }
