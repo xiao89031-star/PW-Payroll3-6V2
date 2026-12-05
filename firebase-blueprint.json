@@ -17,8 +17,9 @@
         },
         "role": {
           "type": "string",
-          "description": "Role level",
-          "enum": ["superadmin", "hr_manager", "viewer"]
+          "description": "Assigned RBAC Role ID (built-in or Super Admin-created custom role)",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9_\\-]+$"
         },
         "status": {
           "type": "string",
@@ -27,7 +28,7 @@
         },
         "permissions": {
           "type": "array",
-          "description": "Assigned role permission scopes"
+          "description": "Legacy deprecated field; effective permissions are resolved centrally from /roles/{role}"
         },
         "skipEmailVerification": {
           "type": "boolean",
@@ -638,6 +639,55 @@
         "transactionId": { "type": "string", "maxLength": 128 }
       },
       "required": ["runId", "employeeId", "previousLeaveYear", "newLeaveYear", "expiredDays", "newOpeningBalance", "confirmedBy", "confirmedAt"]
+    },
+    "RoleDefinition": {
+      "title": "RoleDefinition",
+      "description": "Centralized Role-Based Access Control (RBAC) role and assigned CMS module permissions.",
+      "type": "object",
+      "properties": {
+        "roleId": {
+          "type": "string",
+          "description": "Unique lowercase slug identifier (e.g. superadmin, hr_manager, hr_staff, viewer)",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Human-readable role display name",
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional summary of role responsibilities",
+          "maxLength": 300
+        },
+        "permissions": {
+          "type": "array",
+          "description": "List of CMS permission keys granted to all admins with this role"
+        },
+        "isSystem": {
+          "type": "boolean",
+          "description": "True for built-in system roles (superadmin, hr_manager, hr_staff, viewer)"
+        },
+        "isReadOnly": {
+          "type": "boolean",
+          "description": "True when role is strictly read-only"
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO timestamp when role was created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO timestamp when role permissions were last updated"
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Super Admin email who last modified this role",
+          "maxLength": 128
+        }
+      },
+      "required": ["roleId", "name", "permissions"]
     }
   },
   "firestore": {
@@ -730,6 +780,12 @@
         "$ref": "#/entities/LeaveExpirationRun"
       },
       "description": "Immutable year-end expiration records"
+    },
+    "/roles/{roleId}": {
+      "schema": {
+        "$ref": "#/entities/RoleDefinition"
+      },
+      "description": "Centralized RBAC role-to-permission mappings managed exclusively by Super Admin"
     }
   }
 }

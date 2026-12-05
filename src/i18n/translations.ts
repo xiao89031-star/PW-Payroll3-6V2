@@ -121,12 +121,13 @@ export const translations = {
     
     // Admin Allowlist
     adminsTitle: 'HR Admin Accounts & Access Control',
-    adminsSubtitle: 'Assign email & password credentials and permissions for authorized HR administrators.',
+    adminsSubtitle: 'Assign email & password credentials and manage role-based permissions.',
     addAdmin: 'Add HR Admin & Assign Password',
     adminEmail: 'Admin Email',
     adminRole: 'Role',
     superadmin: 'Super Admin',
     hrManager: 'HR Manager',
+    hrStaff: 'HR Staff',
     viewer: 'Viewer (Read-Only)',
     demoBadge: 'DEMO',
 
@@ -280,13 +281,14 @@ export const translations = {
     importSuccess: '成功导入薪资记录！',
     
     // Admin Allowlist
-    adminsTitle: 'HR 管理员账号与密码分配',
-    adminsSubtitle: '由超级管理员统一分配登录邮箱、初始密码及操作权限。',
+    adminsTitle: 'HR 管理员账号与角色权限管理',
+    adminsSubtitle: '由超级管理员统一分配登录邮箱、初始密码及角色权限。',
     addAdmin: '添加管理员并分配密码',
     adminEmail: '管理员邮箱地址',
     adminRole: '权限角色',
     superadmin: '超级管理员',
     hrManager: 'HR 经理',
+    hrStaff: 'HR 专员',
     viewer: '只读审计员',
     demoBadge: 'DEMO',
 

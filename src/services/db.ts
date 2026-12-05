@@ -35,6 +35,7 @@ import {
   PayrollRecord,
   PayrollTaxSettings,
   PayrollTaxSnapshot,
+  RoleDefinition,
   AuditLog,
   TelegramSettings,
   MessageLog,
@@ -77,6 +78,19 @@ import {
   OptionalEmployeeStringField,
   sanitizeLeavePolicyForFirestore,
 } from '../utils/employeePayload';
+import {
+  buildRolesMap,
+  DEFAULT_ROLE_DEFINITIONS,
+  getDefaultPermissionsForRole,
+  getSortedRolesList,
+  isSystemRoleId,
+  normalizeRoleId,
+  sanitizeRolePermissions,
+  slugifyRoleName,
+  SYSTEM_ROLE_IDS,
+} from '../utils/rbac';
+
+export { getDefaultPermissionsForRole };
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'tttaaa220011@gmail.com';
 export const BOOTSTRAP_ADMIN_EMAILS = ['tttaaa220011@gmail.com', 'xiao89031@gmail.com'];
@@ -95,6 +109,7 @@ const STORAGE_KEYS = {
   RECORDS: 'hr_cms_records_cache',
   AUDIT: 'hr_cms_audit_cache',
   ADMINS: 'hr_cms_admins_cache',
+  ROLES: 'hr_cms_roles_cache',
   TELEGRAM_SETTINGS: 'hr_cms_telegram_settings_cache',
   PAYROLL_TAX_SETTINGS: 'hr_cms_payroll_tax_settings_cache',
   CONFIRMATIONS: 'hr_cms_confirmations_cache',
@@ -125,41 +140,27 @@ function setLocal<T>(key: string, val: T): void {
   } catch {}
 }
 
-export function getDefaultPermissionsForRole(role: AdminRoleValue): string[] {
-  if (role === 'superadmin') {
-    return [
-      'employees',
-      'payroll',
-      'tax_settings',
-      'telegram_send',
-      'telegram_settings',
-      'admin_manage',
-      'audit_logs',
-      'leave_view',
-      'leave_requests',
-      'leave_approve',
-      'leave_adjust',
-      'leave_policies',
-      'leave_expire',
-    ];
-  }
-  if (role === 'viewer') {
-    return ['employees', 'payroll', 'leave_view', 'audit_logs'];
-  }
-  return ['employees', 'payroll', 'telegram_send', 'audit_logs', 'leave_view', 'leave_requests', 'leave_approve'];
-}
-
-function normalizeAdminRoleValue(rawRole: unknown): AdminRoleValue {
-  if (rawRole === 'superadmin') return 'superadmin';
-  if (rawRole === 'viewer') return 'viewer';
-  return 'hr_manager';
-}
-
 export interface AdminProfileCheckResult {
   isAuthorized: boolean;
   isDisabled?: boolean;
   role: AdminRoleValue | null;
   admin?: Admin;
+}
+
+function sanitizeAdminDocForRbac(docId: string, data: Record<string, unknown>, fallbackEmail?: string): Admin {
+  const { permissions: _ignoredLegacyPerms, ...rest } = data;
+  const role = normalizeRoleId(data.role);
+  const status: AdminStatus = data.status === 'disabled' ? 'disabled' : 'active';
+  const email = (typeof data.email === 'string' && data.email.trim() ? data.email : fallbackEmail || '')
+    .toLowerCase()
+    .trim();
+  return {
+    ...(rest as Omit<Admin, 'id' | 'email' | 'role' | 'status'>),
+    id: docId,
+    email,
+    role,
+    status,
+  };
 }
 
 export async function getAdminProfile(
@@ -179,26 +180,14 @@ export async function getAdminProfile(
         email: normalizedEmail,
         role: 'superadmin',
         status: 'active',
-        permissions: getDefaultPermissionsForRole('superadmin'),
       },
     };
   }
 
   const mapDoc = (docId: string, data: Omit<Admin, 'id'>): AdminProfileCheckResult => {
-    const role = normalizeAdminRoleValue(data.role);
-    const status: AdminStatus = data.status === 'disabled' ? 'disabled' : 'active';
-    const adminObj: Admin = {
-      id: docId,
-      ...data,
-      email: (data.email || normalizedEmail).toLowerCase().trim(),
-      role,
-      status,
-      permissions: Array.isArray(data.permissions) && data.permissions.length > 0
-        ? data.permissions
-        : getDefaultPermissionsForRole(role),
-    };
+    const adminObj = sanitizeAdminDocForRbac(docId, data as Record<string, unknown>, normalizedEmail);
 
-    if (status === 'disabled') {
+    if (adminObj.status === 'disabled') {
       return {
         isAuthorized: false,
         isDisabled: true,
@@ -210,7 +199,7 @@ export async function getAdminProfile(
     return {
       isAuthorized: true,
       isDisabled: false,
-      role,
+      role: adminObj.role,
       admin: adminObj,
     };
   };
@@ -257,7 +246,6 @@ export function subscribeOwnAdminProfile(
         email: normalizedEmail,
         role: 'superadmin',
         status: 'active',
-        permissions: getDefaultPermissionsForRole('superadmin'),
       },
     });
     return () => {};
@@ -267,23 +255,15 @@ export function subscribeOwnAdminProfile(
     doc(db, 'admins', normalizedEmail),
     async (snap) => {
       if (snap.exists()) {
-        const data = snap.data() as Omit<Admin, 'id'>;
-        const role = normalizeAdminRoleValue(data.role);
-        const status: AdminStatus = data.status === 'disabled' ? 'disabled' : 'active';
-        const adminObj: Admin = {
-          id: snap.id,
-          ...data,
-          email: (data.email || normalizedEmail).toLowerCase().trim(),
-          role,
-          status,
-          permissions: Array.isArray(data.permissions) && data.permissions.length > 0
-            ? data.permissions
-            : getDefaultPermissionsForRole(role),
-        };
-        if (status === 'disabled') {
+        const adminObj = sanitizeAdminDocForRbac(
+          snap.id,
+          snap.data() as Record<string, unknown>,
+          normalizedEmail
+        );
+        if (adminObj.status === 'disabled') {
           onUpdate({ isAuthorized: false, isDisabled: true, role: null, admin: adminObj });
         } else {
-          onUpdate({ isAuthorized: true, isDisabled: false, role, admin: adminObj });
+          onUpdate({ isAuthorized: true, isDisabled: false, role: adminObj.role, admin: adminObj });
         }
         return;
       }
@@ -319,22 +299,11 @@ function normalizeAdminSnapshot(snapshot: { forEach: (cb: (docSnap: any) => void
   const legacyDocs: Array<{ docId: string; admin: Admin }> = [];
 
   snapshot.forEach((docSnap: any) => {
-    const data = docSnap.data() as Omit<Admin, 'id'>;
-    const normEmail = (data.email || '').toLowerCase().trim();
+    const data = docSnap.data() as Record<string, unknown>;
+    const normEmail = (typeof data.email === 'string' ? data.email : '').toLowerCase().trim();
     if (!normEmail) return;
 
-    const role = normalizeAdminRoleValue(data.role);
-    const status: AdminStatus = data.status === 'disabled' ? 'disabled' : 'active';
-    const item: Admin = {
-      id: docSnap.id,
-      ...data,
-      email: normEmail,
-      role,
-      status,
-      permissions: Array.isArray(data.permissions) && data.permissions.length > 0
-        ? data.permissions
-        : getDefaultPermissionsForRole(role),
-    };
+    const item = sanitizeAdminDocForRbac(docSnap.id, data, normEmail);
 
     const existing = byEmail.get(normEmail);
     if (!existing || docSnap.id === normEmail) {
@@ -368,7 +337,6 @@ export async function getAdmins(): Promise<Admin[]> {
           name: legacy.admin.name || '',
           role: legacy.admin.role,
           status: legacy.admin.status || 'active',
-          permissions: legacy.admin.permissions || getDefaultPermissionsForRole(legacy.admin.role),
           createdAt: legacy.admin.createdAt || new Date().toISOString(),
         });
       }
@@ -408,17 +376,13 @@ export async function addAdmin(admin: Admin, actedByEmail?: string): Promise<voi
   const now = new Date().toISOString();
   const actor = actedByEmail || auth.currentUser?.email || 'superadmin';
   const status: AdminStatus = admin.status === 'disabled' ? 'disabled' : 'active';
-  const permissions =
-    Array.isArray(admin.permissions) && admin.permissions.length > 0
-      ? admin.permissions
-      : getDefaultPermissionsForRole(admin.role);
+  const role = normalizeRoleId(admin.role);
 
   const record: Record<string, unknown> = {
     email: normalizedEmail,
     name: (admin.name || '').trim(),
-    role: admin.role,
+    role,
     status,
-    permissions,
     createdAt: admin.createdAt || now,
     updatedAt: now,
     updatedBy: actor,
@@ -450,7 +414,7 @@ export async function addAdmin(admin: Admin, actedByEmail?: string): Promise<voi
 
     await addAuditLog(
       existed ? 'admin_updated' : 'admin_added',
-      `${existed ? 'Updated' : 'Added'} admin ${normalizedEmail} (Role: ${admin.role}, Status: ${status})`,
+      `${existed ? 'Updated' : 'Added'} admin ${normalizedEmail} (Role: ${role}, Status: ${status})`,
       actor
     );
   } catch (error) {
@@ -484,7 +448,6 @@ export async function ensureBootstrapAdminRecord(email: string, name?: string): 
         name: (name || 'Super Admin').trim(),
         role: 'superadmin',
         status: 'active',
-        permissions: getDefaultPermissionsForRole('superadmin'),
         createdAt: now,
         updatedAt: now,
         updatedBy: normalizedEmail,
@@ -493,6 +456,241 @@ export async function ensureBootstrapAdminRecord(email: string, name?: string): 
     );
   } catch {
     // Non-blocking: bootstrap superadmin is already authorized directly by Firestore rules
+  }
+}
+
+// ---------------------- CENTRALIZED ROLES (RBAC) ----------------------
+
+export async function getRoles(): Promise<RoleDefinition[]> {
+  if (isUnauthenticatedDemoMode()) {
+    const cached = getLocal<RoleDefinition[]>(STORAGE_KEYS.ROLES, []);
+    return getSortedRolesList(buildRolesMap(cached));
+  }
+  try {
+    const snapshot = await getDocs(collection(db, 'roles'));
+    const docs: RoleDefinition[] = [];
+    snapshot.forEach((docSnap) => {
+      const data = docSnap.data() as Omit<RoleDefinition, 'id'>;
+      docs.push({ id: docSnap.id, ...data, roleId: data.roleId || docSnap.id });
+    });
+    const sorted = getSortedRolesList(buildRolesMap(docs));
+    setLocal(STORAGE_KEYS.ROLES, sorted);
+    return sorted;
+  } catch (error) {
+    console.warn('Error loading roles from Firestore:', error);
+    const cached = getLocal<RoleDefinition[]>(STORAGE_KEYS.ROLES, []);
+    return getSortedRolesList(buildRolesMap(cached));
+  }
+}
+
+export function subscribeRoles(
+  onData: (roles: RoleDefinition[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'roles'),
+    (snapshot) => {
+      const docs: RoleDefinition[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data() as Omit<RoleDefinition, 'id'>;
+        docs.push({ id: docSnap.id, ...data, roleId: data.roleId || docSnap.id });
+      });
+      const sorted = getSortedRolesList(buildRolesMap(docs));
+      setLocal(STORAGE_KEYS.ROLES, sorted);
+      onData(sorted);
+    },
+    (error) => {
+      console.warn('Roles subscription warning:', error);
+      if (onError) onError(error);
+    }
+  );
+}
+
+export async function ensureDefaultRolesSeeded(actedByEmail?: string): Promise<void> {
+  if (isUnauthenticatedDemoMode() || !auth.currentUser) return;
+  try {
+    const snapshot = await getDocs(collection(db, 'roles'));
+    const existingIds = new Set<string>();
+    snapshot.forEach((d) => existingIds.add(d.id));
+    const missing = SYSTEM_ROLE_IDS.filter((id) => !existingIds.has(id));
+    if (missing.length === 0) return;
+
+    const now = new Date().toISOString();
+    const actor = actedByEmail || auth.currentUser.email || 'superadmin';
+    const batch = writeBatch(db);
+    for (const sysId of missing) {
+      const def = DEFAULT_ROLE_DEFINITIONS[sysId];
+      batch.set(doc(db, 'roles', sysId), {
+        roleId: def.roleId,
+        name: def.name,
+        description: def.description || '',
+        permissions: [...def.permissions],
+        isSystem: true,
+        isReadOnly: Boolean(def.isReadOnly),
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: actor,
+      });
+    }
+    await batch.commit();
+  } catch (error) {
+    console.warn('Non-blocking default roles seed warning:', error);
+  }
+}
+
+export async function saveRoleDefinition(
+  input: {
+    roleId?: string;
+    name: string;
+    description?: string;
+    permissions: string[];
+    isReadOnly?: boolean;
+  },
+  actedByEmail?: string
+): Promise<RoleDefinition> {
+  const cleanName = String(input.name || '').trim();
+  if (!cleanName) {
+    throw new Error('Role name is required.');
+  }
+
+  const rawRoleId = input.roleId ? normalizeRoleId(input.roleId) : slugifyRoleName(cleanName);
+  const roleId = rawRoleId && /^[a-z0-9_-]{1,64}$/.test(rawRoleId) ? rawRoleId : '';
+  if (!roleId) {
+    throw new Error('Role identifier must contain letters or numbers.');
+  }
+
+  if (roleId === 'superadmin') {
+    throw new Error('Super Admin always has full access and cannot be restricted.');
+  }
+
+  const isSystem = isSystemRoleId(roleId);
+  const fallbackDef = isSystem ? DEFAULT_ROLE_DEFINITIONS[roleId] : undefined;
+  const isReadOnly = roleId === 'viewer' ? true : Boolean(input.isReadOnly);
+  const permissions = sanitizeRolePermissions(roleId, input.permissions, isReadOnly);
+  const now = new Date().toISOString();
+  const actor = actedByEmail || auth.currentUser?.email || 'superadmin';
+
+  const firestorePayload: Record<string, unknown> = {
+    roleId,
+    name: cleanName.slice(0, 80),
+    description: String(input.description ?? fallbackDef?.description ?? '').trim().slice(0, 300),
+    permissions,
+    isSystem,
+    isReadOnly,
+    updatedAt: now,
+    updatedBy: actor,
+  };
+
+  if (isUnauthenticatedDemoMode()) {
+    const existing = getLocal<RoleDefinition[]>(STORAGE_KEYS.ROLES, []);
+    const map = buildRolesMap(existing);
+    const createdAt = map[roleId]?.createdAt || now;
+    const saved: RoleDefinition = {
+      id: roleId,
+      roleId,
+      name: firestorePayload.name as string,
+      description: firestorePayload.description as string,
+      permissions,
+      isSystem,
+      isReadOnly,
+      createdAt,
+      updatedAt: now,
+      updatedBy: actor,
+    };
+    const nextList = getSortedRolesList({ ...map, [roleId]: saved });
+    setLocal(STORAGE_KEYS.ROLES, nextList);
+    await addAuditLog(
+      'role_permissions_updated',
+      `Updated role "${saved.name}" (${roleId}) permissions: ${permissions.join(', ') || 'none'}`,
+      actor
+    );
+    return saved;
+  }
+
+  try {
+    const ref = doc(db, 'roles', roleId);
+    let createdAt = now;
+    try {
+      const existingSnap = await getDoc(ref);
+      if (existingSnap.exists()) {
+        const existingData = existingSnap.data() as Partial<RoleDefinition>;
+        if (typeof existingData.createdAt === 'string' && existingData.createdAt) {
+          createdAt = existingData.createdAt;
+        }
+      }
+    } catch {
+      // Proceed cleanly
+    }
+
+    const fullPayload: Record<string, unknown> = { ...firestorePayload, createdAt };
+    await setDoc(ref, fullPayload, { merge: true });
+
+    const saved: RoleDefinition = {
+      id: roleId,
+      roleId,
+      name: firestorePayload.name as string,
+      description: firestorePayload.description as string,
+      permissions,
+      isSystem,
+      isReadOnly,
+      createdAt,
+      updatedAt: now,
+      updatedBy: actor,
+    };
+
+    const existingLocal = getLocal<RoleDefinition[]>(STORAGE_KEYS.ROLES, []);
+    const map = buildRolesMap(existingLocal);
+    setLocal(STORAGE_KEYS.ROLES, getSortedRolesList({ ...map, [roleId]: saved }));
+
+    await addAuditLog(
+      'role_permissions_updated',
+      `Updated role "${saved.name}" (${roleId}) permissions: ${permissions.join(', ') || 'none'}`,
+      actor
+    );
+    return saved;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `roles/${roleId}`);
+  }
+}
+
+export async function deleteRoleDefinition(roleIdInput: string, actedByEmail?: string): Promise<void> {
+  const roleId = normalizeRoleId(roleIdInput);
+  if (isSystemRoleId(roleId)) {
+    throw new Error('Built-in system roles cannot be deleted.');
+  }
+
+  const actor = actedByEmail || auth.currentUser?.email || 'superadmin';
+
+  if (isUnauthenticatedDemoMode()) {
+    const existing = getLocal<RoleDefinition[]>(STORAGE_KEYS.ROLES, []);
+    setLocal(
+      STORAGE_KEYS.ROLES,
+      existing.filter((r) => r.roleId !== roleId && r.id !== roleId)
+    );
+    await addAuditLog('role_deleted', `Deleted custom role (${roleId})`, actor);
+    return;
+  }
+
+  try {
+    const assignedSnap = await getDocs(
+      query(collection(db, 'admins'), where('role', '==', roleId), limit(1))
+    );
+    if (!assignedSnap.empty) {
+      throw new Error('Cannot delete this role while one or more admins are assigned to it. Reassign them first.');
+    }
+
+    await deleteDoc(doc(db, 'roles', roleId));
+    const existing = getLocal<RoleDefinition[]>(STORAGE_KEYS.ROLES, []);
+    setLocal(
+      STORAGE_KEYS.ROLES,
+      existing.filter((r) => r.roleId !== roleId && r.id !== roleId)
+    );
+    await addAuditLog('role_deleted', `Deleted custom role (${roleId})`, actor);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('Cannot delete this role')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.DELETE, `roles/${roleId}`);
   }
 }
 

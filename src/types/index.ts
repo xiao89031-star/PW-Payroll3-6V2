@@ -9,7 +9,21 @@ export type ConfirmationStatus = 'pending' | 'confirmed' | 'disputed' | 'locked'
 
 export type AdminStatus = 'active' | 'disabled';
 
-export type AdminRoleValue = 'superadmin' | 'hr_manager' | 'viewer';
+export type BuiltInAdminRole = 'superadmin' | 'hr_manager' | 'hr_staff' | 'viewer';
+export type AdminRoleValue = BuiltInAdminRole | (string & {});
+
+export interface RoleDefinition {
+  id?: string;
+  roleId: string;
+  name: string;
+  description?: string;
+  permissions: string[];
+  isSystem?: boolean;
+  isReadOnly?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
 
 export interface Admin {
   id?: string;
@@ -17,6 +31,7 @@ export interface Admin {
   name?: string;
   role: AdminRoleValue;
   status?: AdminStatus;
+  /** @deprecated Legacy field ignored by centralized RBAC; permissions come strictly from RoleDefinition */
   permissions?: string[];
   skipEmailVerification?: boolean;
   createdBySuperAdmin?: boolean;

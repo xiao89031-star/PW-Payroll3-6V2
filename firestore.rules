@@ -56,52 +56,66 @@ service cloud.firestore {
       );
     }
 
-    // Any authorized active user in /admins (Super Admin, HR Manager, or Viewer)
-    function isAllowedAdmin() {
-      return isSuperAdmin() || (
-        isVerifiedOrProvisionedAdmin() && (
-          (
-            exists(/databases/$(database)/documents/admins/$(userEmail())) &&
-            get(/databases/$(database)/documents/admins/$(userEmail())).data.get('status', 'active') == 'active'
-          ) ||
-          (
-            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', 'active') == 'active'
-          )
+    function hasActiveAdminDoc() {
+      return (
+        exists(/databases/$(database)/documents/admins/$(userEmail())) &&
+        get(/databases/$(database)/documents/admins/$(userEmail())).data.get('status', 'active') == 'active'
+      ) || (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', 'active') == 'active'
+      );
+    }
+
+    function getCallerRoleId() {
+      return exists(/databases/$(database)/documents/admins/$(userEmail()))
+        ? get(/databases/$(database)/documents/admins/$(userEmail())).data.get('role', 'hr_manager')
+        : (exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+            ? get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', 'hr_manager')
+            : '');
+    }
+
+    function isRoleReadOnly(roleId) {
+      return roleId == 'viewer' || (
+        roleId != '' &&
+        exists(/databases/$(database)/documents/roles/$(roleId)) &&
+        get(/databases/$(database)/documents/roles/$(roleId)).data.get('isReadOnly', false) == true
+      );
+    }
+
+    // Centralized Role-to-Permission lookup (single source of truth in /roles/{roleId}, with built-in defaults if unseeded)
+    function roleHasPermission(roleId, perm) {
+      return roleId == 'superadmin' || (
+        roleId != '' &&
+        !isRoleReadOnly(roleId) && (
+          exists(/databases/$(database)/documents/roles/$(roleId))
+            ? perm in get(/databases/$(database)/documents/roles/$(roleId)).data.get('permissions', [])
+            : (
+                (roleId == 'hr_manager' && perm in ['employees', 'payroll', 'telegram_send', 'audit_logs', 'leave_view', 'leave_requests', 'leave_approve']) ||
+                (roleId == 'hr_staff' && perm in ['employees', 'payroll', 'leave_view', 'leave_requests'])
+              )
         )
       );
     }
 
-    // Active non-viewer HR Admin (blocks Viewer role from modifying records)
+    // Any authorized active user in /admins
+    function isAllowedAdmin() {
+      return isSuperAdmin() || (isVerifiedOrProvisionedAdmin() && hasActiveAdminDoc());
+    }
+
+    // Active non-readonly HR Admin (blocks Viewer / read-only roles from modifying records)
     function isActiveNonViewerAdmin() {
       return isSuperAdmin() || (
-        isVerifiedOrProvisionedAdmin() && (
-          (
-            exists(/databases/$(database)/documents/admins/$(userEmail())) &&
-            get(/databases/$(database)/documents/admins/$(userEmail())).data.get('status', 'active') == 'active' &&
-            get(/databases/$(database)/documents/admins/$(userEmail())).data.get('role', 'hr_manager') != 'viewer'
-          ) ||
-          (
-            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('status', 'active') == 'active' &&
-            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', 'hr_manager') != 'viewer'
-          )
-        )
+        isVerifiedOrProvisionedAdmin() &&
+        hasActiveAdminDoc() &&
+        !isRoleReadOnly(getCallerRoleId())
       );
     }
 
     function hasAdminPermission(perm) {
       return isSuperAdmin() || (
-        isActiveNonViewerAdmin() && (
-          (
-            exists(/databases/$(database)/documents/admins/$(userEmail())) &&
-            perm in get(/databases/$(database)/documents/admins/$(userEmail())).data.get('permissions', [])
-          ) ||
-          (
-            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-            perm in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('permissions', [])
-          )
-        )
+        isVerifiedOrProvisionedAdmin() &&
+        hasActiveAdminDoc() &&
+        roleHasPermission(getCallerRoleId(), perm)
       );
     }
 
@@ -109,10 +123,37 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_@.\\-]+$');
     }
 
+    function isValidRole(data) {
+      return data.keys().hasAll(['roleId', 'name', 'permissions'])
+        && data.keys().hasOnly(['roleId', 'name', 'description', 'permissions', 'isSystem', 'isReadOnly', 'createdAt', 'updatedAt', 'updatedBy'])
+        && data.roleId is string && data.roleId.size() > 0 && data.roleId.size() <= 64 && data.roleId.matches('^[a-z0-9_\\-]+$')
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 80
+        && (!('description' in data) || (data.description is string && data.description.size() <= 300))
+        && data.permissions is list && data.permissions.size() <= 30
+        && (data.permissions.size() == 0 || data.permissions[0] is string)
+        && (!('isSystem' in data) || data.isSystem is bool)
+        && (!('isReadOnly' in data) || data.isReadOnly is bool)
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64))
+        && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128))
+        && !(data.roleId == 'superadmin' && data.get('isReadOnly', false) == true)
+        && !(data.roleId == 'viewer' && data.get('isReadOnly', true) != true)
+        && !(data.get('isReadOnly', false) == true && (
+             'tax_settings' in data.permissions ||
+             'telegram_send' in data.permissions ||
+             'leave_requests' in data.permissions ||
+             'leave_approve' in data.permissions ||
+             'leave_adjust' in data.permissions ||
+             'leave_policies' in data.permissions ||
+             'leave_expire' in data.permissions
+           ));
+    }
+
     function isValidAdmin(data) {
       return data.keys().hasAll(['email', 'role'])
         && data.email is string && data.email.size() > 0 && data.email.size() <= 128
-        && data.role in ['superadmin', 'hr_manager', 'viewer']
+        && data.role is string && data.role.size() > 0 && data.role.size() <= 64 && data.role.matches('^[a-z0-9_\\-]+$')
+        && (data.role in ['superadmin', 'hr_manager', 'hr_staff', 'viewer'] || exists(/databases/$(database)/documents/roles/$(data.role)))
         && (!('name' in data) || (data.name is string && data.name.size() <= 100))
         && (!('status' in data) || data.status in ['active', 'disabled'])
         && (!('permissions' in data) || (data.permissions is list && data.permissions.size() <= 30))
@@ -248,29 +289,43 @@ service cloud.firestore {
       allow delete: if isSuperAdmin() && isValidId(adminId) && adminId != 'xiao89031@gmail.com' && adminId != 'tttaaa220011@gmail.com';
     }
 
-    // 2. Employees Collection (Viewer read-only; active HR/Super Admin write)
+    // 2. Centralized RBAC Roles Collection (Super Admin writes; active admins read)
+    match /roles/{roleId} {
+      allow get: if isAllowedAdmin() && isValidId(roleId);
+      allow list: if isAllowedAdmin();
+      allow create, update: if isSuperAdmin()
+        && isValidId(roleId)
+        && isValidRole(request.resource.data)
+        && request.resource.data.roleId == roleId;
+      allow delete: if isSuperAdmin()
+        && isValidId(roleId)
+        && !(roleId in ['superadmin', 'hr_manager', 'hr_staff', 'viewer']);
+    }
+
+    // 3. Employees Collection (Active admins read; writes require 'employees' or 'leave_policies' role permission)
     match /employees/{employeeDocId} {
       allow get: if isAllowedAdmin() && isValidId(employeeDocId);
       allow list: if isAllowedAdmin();
-      allow create, update, delete: if isActiveNonViewerAdmin() && isValidId(employeeDocId);
+      allow create, update, delete: if (hasAdminPermission('employees') || hasAdminPermission('leave_policies'))
+        && isValidId(employeeDocId);
     }
 
-    // 3. Payroll Months Collection
+    // 4. Payroll Months Collection (Writes require 'payroll' role permission)
     match /payrollMonths/{monthId} {
       allow get: if isAllowedAdmin() && isValidId(monthId);
       allow list: if isAllowedAdmin();
-      allow create, update, delete: if isActiveNonViewerAdmin() && isValidId(monthId);
+      allow create, update, delete: if hasAdminPermission('payroll') && isValidId(monthId);
     }
 
-    // 4. Payroll Records Collection
+    // 5. Payroll Records Collection (Writes require 'payroll' role permission)
     match /payrollRecords/{recordId} {
       allow get: if isAllowedAdmin() && isValidId(recordId);
       allow list: if isAllowedAdmin();
-      allow create, update, delete: if isActiveNonViewerAdmin() && isValidId(recordId);
+      allow create, update, delete: if hasAdminPermission('payroll') && isValidId(recordId);
     }
 
-    // 5. Telegram Settings Collection
-    // 'default' writes restricted strictly to Super Admin; 'payrollTaxSettings' requires Super Admin OR explicit tax_settings permission
+    // 6. Telegram Settings Collection
+    // 'default' writes restricted strictly to Super Admin; 'payrollTaxSettings' requires Super Admin OR 'tax_settings' role permission
     match /telegramSettings/{settingId} {
       allow get: if isAllowedAdmin() || settingId == 'default';
       allow list: if isSuperAdmin();
@@ -281,21 +336,22 @@ service cloud.firestore {
       allow delete: if isSuperAdmin() && isValidId(settingId);
     }
 
-    // 6. Message Logs Collection
+    // 7. Message Logs Collection
     match /messageLogs/{logId} {
       allow get: if isAllowedAdmin() && isValidId(logId);
       allow list: if isAllowedAdmin();
-      allow create, update, delete: if isActiveNonViewerAdmin() && isValidId(logId);
+      allow create, update, delete: if (hasAdminPermission('telegram_send') || hasAdminPermission('payroll'))
+        && isValidId(logId);
     }
 
-    // 7. Confirmation Records Collection
+    // 8. Confirmation Records Collection
     match /confirmationRecords/{confirmationId} {
       allow get: if isAllowedAdmin() && isValidId(confirmationId);
       allow list: if isAllowedAdmin();
-      allow create, update, delete: if isActiveNonViewerAdmin() && isValidId(confirmationId);
+      allow create, update, delete: if hasAdminPermission('payroll') && isValidId(confirmationId);
     }
 
-    // 8. Audit Logs Collection (append-only for active admins; no delete by viewers)
+    // 9. Audit Logs Collection (append-only for active non-readonly admins)
     match /auditLogs/{logId} {
       allow get: if isAllowedAdmin() && isValidId(logId);
       allow list: if isAllowedAdmin();
@@ -303,13 +359,13 @@ service cloud.firestore {
       allow update, delete: if isSuperAdmin() && isValidId(logId);
     }
 
-    // 9. Processed Telegram Updates Collection (Atomic idempotent deduplication tracking)
+    // 10. Processed Telegram Updates Collection (Atomic idempotent deduplication tracking)
     match /telegramUpdates/{updateId} {
       allow get, create: if isValidId(updateId);
       allow list, update, delete: if isSuperAdmin();
     }
 
-    // 10. Annual Leave Policies Collection (Super Admin or explicit leave_policies writes; active admins/viewers read)
+    // 11. Annual Leave Policies Collection (Super Admin or 'leave_policies' role writes; active admins read)
     match /annualLeavePolicies/{policyId} {
       allow get: if isAllowedAdmin() && isValidId(policyId);
       allow list: if isAllowedAdmin();
@@ -319,7 +375,7 @@ service cloud.firestore {
       allow delete: if isSuperAdmin() && isValidId(policyId);
     }
 
-    // 11. Employee Leave Balances Collection
+    // 12. Employee Leave Balances Collection
     match /employeeLeaveBalances/{balanceId} {
       allow get: if isAllowedAdmin() && isValidId(balanceId);
       allow list: if isAllowedAdmin();
@@ -335,7 +391,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 12. Leave Policy Change History (Immutable append-only)
+    // 13. Leave Policy Change History (Immutable append-only)
     match /leavePolicyChangeLogs/{changeId} {
       allow get: if isAllowedAdmin() && isValidId(changeId);
       allow list: if isAllowedAdmin();
@@ -345,7 +401,7 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // 13. Leave Requests Collection
+    // 14. Leave Requests Collection
     match /leaveRequests/{requestId} {
       allow get: if isAllowedAdmin() && isValidId(requestId);
       allow list: if isAllowedAdmin();
@@ -358,7 +414,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 14. Leave Balance Transactions Ledger (Immutable append-only)
+    // 15. Leave Balance Transactions Ledger (Immutable append-only)
     match /leaveBalanceTransactions/{transactionId} {
       allow get: if isAllowedAdmin() && isValidId(transactionId);
       allow list: if isAllowedAdmin();
@@ -368,7 +424,7 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // 15. Leave Expiration Runs Collection (Immutable year-end execution log)
+    // 16. Leave Expiration Runs Collection (Immutable year-end execution log)
     match /leaveExpirationRuns/{runId} {
       allow get: if isAllowedAdmin() && isValidId(runId);
       allow list: if isAllowedAdmin();

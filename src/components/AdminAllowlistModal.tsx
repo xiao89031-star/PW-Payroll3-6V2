@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Admin, AdminRoleValue, Language } from '../types';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Admin, AdminRoleValue, Language, RoleDefinition } from '../types';
 import { translations } from '../i18n/translations';
 import {
   getAdmins,
@@ -7,10 +7,21 @@ import {
   addAdmin,
   updateAdminStatus,
   deleteAdmin,
-  getDefaultPermissionsForRole,
+  saveRoleDefinition,
+  deleteRoleDefinition,
+  ensureDefaultRolesSeeded,
   BOOTSTRAP_ADMIN_EMAIL,
   isBootstrapAdminEmail,
 } from '../services/db';
+import {
+  CMS_PERMISSIONS,
+  ALL_SUPERADMIN_PERMISSIONS,
+  VIEWER_ALLOWED_PERMISSIONS,
+  formatRoleDisplayName,
+  isSystemRoleId,
+  sanitizeRolePermissions,
+  slugifyRoleName,
+} from '../utils/rbac';
 import {
   resolveCmsAccessUrl,
   buildAdminLoginUrl,
@@ -23,6 +34,7 @@ import { useAuth } from '../context/AuthContext';
 import { auth, provisionAdminEmailPassword, sendAdminPasswordReset } from '../firebase';
 import {
   ShieldCheck,
+  Shield,
   Plus,
   Trash2,
   X,
@@ -42,6 +54,8 @@ import {
   Eye,
   EyeOff,
   Wand2,
+  Lock,
+  Users,
 } from 'lucide-react';
 
 interface AdminAllowlistModalProps {
@@ -49,30 +63,15 @@ interface AdminAllowlistModalProps {
   onClose: () => void;
 }
 
-const ASSIGNABLE_PERMISSIONS = [
-  { id: 'employees', label: 'Employees' },
-  { id: 'payroll', label: 'Monthly Payroll' },
-  { id: 'tax_settings', label: 'Tax & FX Settings' },
-  { id: 'telegram_send', label: 'Send Telegram' },
-  { id: 'audit_logs', label: 'Audit Logs' },
-  { id: 'leave_view', label: 'Leave View' },
-  { id: 'leave_requests', label: 'Leave Requests' },
-  { id: 'leave_approve', label: 'Approve Leave' },
-  { id: 'leave_adjust', label: 'Adjust Balance' },
-  { id: 'leave_policies', label: 'Leave Policies' },
-  { id: 'leave_expire', label: 'Year-End Expire' },
-] as const;
-
-const VIEWER_ALLOWED_PERMISSIONS = ['employees', 'payroll', 'leave_view', 'audit_logs'];
-
 export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
   language,
   onClose,
 }) => {
-  const { user, isSuperAdmin } = useAuth();
+  const { user, isSuperAdmin, rolesList, rolesMap, refreshRoles } = useAuth();
   const t = translations[language];
   const actorEmail = user?.email || BOOTSTRAP_ADMIN_EMAIL;
 
+  const [activeModalTab, setActiveModalTab] = useState<'accounts' | 'roles'>('accounts');
   const [admins, setAdmins] = useState<Admin[]>([]);
   const [loading, setLoading] = useState(true);
   const [newEmail, setNewEmail] = useState('');
@@ -80,11 +79,8 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [newRole, setNewRole] = useState<AdminRoleValue>('hr_manager');
-  const [newPermissions, setNewPermissions] = useState<string[]>(getDefaultPermissionsForRole('hr_manager'));
   const [submitting, setSubmitting] = useState(false);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
-  const [editingPermsEmail, setEditingPermsEmail] = useState<string | null>(null);
-  const [editingPermissions, setEditingPermissions] = useState<string[]>([]);
   const [pendingDelete, setPendingDelete] = useState<{ id: string; email: string } | null>(null);
   const [issuedCredentials, setIssuedCredentials] = useState<{
     email: string;
@@ -94,6 +90,20 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
   const [copiedCredentials, setCopiedCredentials] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Role Management state (Centralized RBAC)
+  const [selectedRoleId, setSelectedRoleId] = useState<string>('hr_manager');
+  const [draftRoleName, setDraftRoleName] = useState<string>('HR Manager');
+  const [draftRoleDescription, setDraftRoleDescription] = useState<string>('');
+  const [draftRolePermissions, setDraftRolePermissions] = useState<string[]>([]);
+  const [draftRoleReadOnly, setDraftRoleReadOnly] = useState<boolean>(false);
+  const [savingRole, setSavingRole] = useState(false);
+  const [deletingRoleId, setDeletingRoleId] = useState<string | null>(null);
+  const [pendingDeleteRole, setPendingDeleteRole] = useState<RoleDefinition | null>(null);
+  const [isCreatingRole, setIsCreatingRole] = useState(false);
+  const [newRoleNameInput, setNewRoleNameInput] = useState('');
+  const [newRoleDescInput, setNewRoleDescInput] = useState('');
+  const [newRoleReadOnlyInput, setNewRoleReadOnlyInput] = useState(false);
 
   // Deployed CMS Access URL state
   const [cmsUrlLoading, setCmsUrlLoading] = useState(true);
@@ -252,6 +262,7 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
       setLoading(false);
     } else if (auth.currentUser) {
       setLoading(true);
+      ensureDefaultRolesSeeded(actorEmail).catch(() => {});
       unsub = subscribeAdmins(
         (list) => {
           setAdmins(list);
@@ -271,6 +282,22 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
       if (unsub) unsub();
     };
   }, [isSuperAdmin]);
+
+  const selectedRoleDef = useMemo(() => {
+    return rolesMap[selectedRoleId] || rolesList[0];
+  }, [rolesMap, rolesList, selectedRoleId]);
+
+  useEffect(() => {
+    if (!selectedRoleDef) return;
+    setDraftRoleName(selectedRoleDef.name);
+    setDraftRoleDescription(selectedRoleDef.description || '');
+    setDraftRoleReadOnly(Boolean(selectedRoleDef.isReadOnly) || selectedRoleDef.roleId === 'viewer');
+    setDraftRolePermissions(
+      selectedRoleDef.roleId === 'superadmin'
+        ? [...ALL_SUPERADMIN_PERMISSIONS]
+        : [...(selectedRoleDef.permissions || [])]
+    );
+  }, [selectedRoleDef]);
 
   const handleSavePublicUrl = async (overrideRaw?: string) => {
     const rawValue = overrideRaw !== undefined ? overrideRaw : customUrlInput;
@@ -457,14 +484,6 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
     setErrorMsg(null);
     setNotice(null);
     setIssuedCredentials(null);
-    const assignedPerms =
-      newRole === 'superadmin'
-        ? getDefaultPermissionsForRole('superadmin')
-        : newRole === 'viewer'
-        ? newPermissions.filter((p) => VIEWER_ALLOWED_PERMISSIONS.includes(p))
-        : newPermissions.length > 0
-        ? newPermissions
-        : getDefaultPermissionsForRole('hr_manager');
 
     try {
       let provisionOutcome: { status: 'created' | 'already_exists'; verificationSent: boolean } | null = null;
@@ -481,7 +500,6 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
           name: newName.trim(),
           role: newRole,
           status: 'active',
-          permissions: assignedPerms,
           ...(trimmedPassword
             ? {
                 skipEmailVerification: true,
@@ -502,7 +520,6 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
             name: newName.trim(),
             role: newRole,
             status: 'active',
-            permissions: assignedPerms,
             ...(provisionedDirectLogin
               ? {
                   skipEmailVerification: true,
@@ -515,6 +532,8 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
         );
       }
 
+      const roleDisplay = formatRoleDisplayName(newRole, rolesMap, language);
+
       if (provisionOutcome?.status === 'created') {
         setIssuedCredentials({
           email: cleanEmail,
@@ -523,26 +542,20 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
         });
         setNotice(
           language === 'zh'
-            ? `已创建管理员 ${cleanEmail} 并分配密码。账号已立即启用，无需邮箱验证，可直接登录。`
-            : `Created ${cleanEmail} with assigned password. Account is active immediately — no email verification required.`
+            ? `已创建管理员 ${cleanEmail}（角色：${roleDisplay}）并分配密码。账号已立即启用，无需邮箱验证，可直接登录。`
+            : `Created ${cleanEmail} (${roleDisplay}) with assigned password. Account is active immediately — no email verification required.`
         );
       } else if (provisionOutcome?.status === 'already_exists') {
         setNotice(
           language === 'zh'
-            ? `已更新 ${cleanEmail} 的白名单权限。该邮箱已在登录系统中存在密码；如需更换密码，可点击下方列表的「重置密码」发送重置邮件。`
-            : `Updated allowlist access for ${cleanEmail}. This email already has a password account; click Reset Password in the list below if needed.`
+            ? `已更新 ${cleanEmail} 的角色为 ${roleDisplay}。该邮箱已在登录系统中存在密码；如需更换密码，可点击下方列表的「重置密码」发送重置邮件。`
+            : `Updated role (${roleDisplay}) for ${cleanEmail}. This email already has a password account; click Reset in the list below if needed.`
         );
       } else {
         setNotice(
           language === 'zh'
-            ? `已将 ${cleanEmail} 加入管理员白名单。`
-            : `Added ${cleanEmail} (${
-                newRole === 'superadmin'
-                  ? 'Super Admin'
-                  : newRole === 'viewer'
-                  ? 'Viewer (Read-Only)'
-                  : 'HR Manager'
-              }) as Active Admin.`
+            ? `已将 ${cleanEmail}（${roleDisplay}）加入管理员白名单。`
+            : `Added ${cleanEmail} (${roleDisplay}) as Active Admin.`
         );
       }
 
@@ -551,7 +564,6 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
       setNewPassword('');
       setShowNewPassword(false);
       setNewRole('hr_manager');
-      setNewPermissions(getDefaultPermissionsForRole('hr_manager'));
     } catch (err: any) {
       console.error(err);
       setErrorMsg(err?.message || 'Failed to save admin to Firestore.');
@@ -588,11 +600,7 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
     try {
       if (isDemoMode) {
         setAdmins((prev) =>
-          prev.map((a) =>
-            a.email === admin.email
-              ? { ...a, role: nextRole, permissions: getDefaultPermissionsForRole(nextRole) }
-              : a
-          )
+          prev.map((a) => (a.email === admin.email ? { ...a, role: nextRole } : a))
         );
       } else {
         await addAdmin(
@@ -600,19 +608,15 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
             ...admin,
             role: nextRole,
             status: admin.status || 'active',
-            permissions: getDefaultPermissionsForRole(nextRole),
           },
           actorEmail
         );
       }
+      const nextRoleName = formatRoleDisplayName(nextRole, rolesMap, language);
       setNotice(
-        `Updated ${admin.email} role to ${
-          nextRole === 'superadmin'
-            ? 'Super Admin'
-            : nextRole === 'viewer'
-            ? 'Viewer (Read-Only)'
-            : 'HR Manager'
-        }.`
+        language === 'zh'
+          ? `已将 ${admin.email} 的角色更新为「${nextRoleName}」，其操作权限已自动同步生效。`
+          : `Updated ${admin.email} role to ${nextRoleName}. Permissions updated automatically.`
       );
     } catch (err: any) {
       console.error(err);
@@ -684,57 +688,137 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
     }
   };
 
-  const handleOpenEditPermissions = (admin: Admin) => {
-    if (!isSuperAdmin || admin.role === 'superadmin') return;
-    if (editingPermsEmail === admin.email) {
-      setEditingPermsEmail(null);
+  const handleSaveRoleConfig = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!isSuperAdmin || !selectedRoleDef || selectedRoleDef.roleId === 'superadmin') return;
+
+    const cleanName = draftRoleName.trim();
+    if (!cleanName) {
+      setErrorMsg(language === 'zh' ? '请输入角色名称。' : 'Role name is required.');
       return;
     }
-    const basePerms =
-      Array.isArray(admin.permissions) && admin.permissions.length > 0
-        ? admin.permissions
-        : getDefaultPermissionsForRole(admin.role);
-    setEditingPermsEmail(admin.email);
-    setEditingPermissions(basePerms);
+
+    setSavingRole(true);
     setErrorMsg(null);
     setNotice(null);
-  };
-
-  const handleSaveAdminPermissions = async (admin: Admin) => {
-    if (!isSuperAdmin || admin.role === 'superadmin') return;
-    const sanitizedPerms =
-      admin.role === 'viewer'
-        ? editingPermissions.filter((p) => VIEWER_ALLOWED_PERMISSIONS.includes(p))
-        : editingPermissions;
-
-    setErrorMsg(null);
-    setNotice(null);
-    setActionBusyId(admin.email);
     try {
-      if (isDemoMode) {
-        setAdmins((prev) =>
-          prev.map((a) => (a.email === admin.email ? { ...a, permissions: sanitizedPerms } : a))
-        );
-      } else {
-        await addAdmin(
-          {
-            ...admin,
-            permissions: sanitizedPerms,
-          },
-          actorEmail
-        );
-      }
-      setEditingPermsEmail(null);
+      const saved = await saveRoleDefinition(
+        {
+          roleId: selectedRoleDef.roleId,
+          name: cleanName,
+          description: draftRoleDescription.trim(),
+          permissions: sanitizeRolePermissions(
+            selectedRoleDef.roleId,
+            draftRolePermissions,
+            draftRoleReadOnly
+          ),
+          isReadOnly: selectedRoleDef.roleId === 'viewer' ? true : draftRoleReadOnly,
+        },
+        actorEmail
+      );
+      await refreshRoles();
       setNotice(
         language === 'zh'
-          ? `已更新 ${admin.email} 的权限设置并立即生效。`
-          : `Updated permissions for ${admin.email}. Changes apply immediately.`
+          ? `已保存角色「${saved.name}」的权限配置，所有分配该角色的管理员权限已立即生效。`
+          : `Saved permissions for role "${saved.name}". Changes apply immediately to all admins assigned to this role.`
       );
     } catch (err: any) {
       console.error(err);
-      setErrorMsg(err?.message || 'Failed to save admin permissions.');
+      setErrorMsg(err?.message || 'Failed to save role permissions.');
     } finally {
-      setActionBusyId(null);
+      setSavingRole(false);
+    }
+  };
+
+  const handleCreateCustomRole = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin) return;
+    const cleanName = newRoleNameInput.trim();
+    if (!cleanName) {
+      setErrorMsg(language === 'zh' ? '请输入新角色名称。' : 'Please enter a name for the new role.');
+      return;
+    }
+
+    const slug = slugifyRoleName(cleanName);
+    if (!slug) {
+      setErrorMsg(
+        language === 'zh'
+          ? '角色名称至少需要包含英文或数字以生成角色标识。'
+          : 'Role name must contain letters or numbers.'
+      );
+      return;
+    }
+    if (rolesMap[slug]) {
+      setErrorMsg(
+        language === 'zh'
+          ? `已存在标识为 "${slug}" 的角色，请换一个名称。`
+          : `A role with identifier "${slug}" already exists.`
+      );
+      return;
+    }
+
+    setSavingRole(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const initialPerms = newRoleReadOnlyInput
+        ? ['employees', 'payroll', 'leave_view', 'audit_logs']
+        : ['employees', 'payroll', 'leave_view'];
+      const created = await saveRoleDefinition(
+        {
+          roleId: slug,
+          name: cleanName,
+          description: newRoleDescInput.trim(),
+          permissions: initialPerms,
+          isReadOnly: newRoleReadOnlyInput,
+        },
+        actorEmail
+      );
+      await refreshRoles();
+      setSelectedRoleId(created.roleId);
+      setIsCreatingRole(false);
+      setNewRoleNameInput('');
+      setNewRoleDescInput('');
+      setNewRoleReadOnlyInput(false);
+      setNotice(
+        language === 'zh'
+          ? `已创建新角色「${created.name}」。请在下方勾选该角色可访问的功能模块并保存。`
+          : `Created role "${created.name}". Configure its permissions below.`
+      );
+    } catch (err: any) {
+      console.error(err);
+      setErrorMsg(err?.message || 'Failed to create role.');
+    } finally {
+      setSavingRole(false);
+    }
+  };
+
+  const handleConfirmDeleteRole = async () => {
+    if (!isSuperAdmin || !pendingDeleteRole) return;
+    if (isSystemRoleId(pendingDeleteRole.roleId)) {
+      setErrorMsg(language === 'zh' ? '系统内置角色不可删除。' : 'System roles cannot be deleted.');
+      setPendingDeleteRole(null);
+      return;
+    }
+
+    setDeletingRoleId(pendingDeleteRole.roleId);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      await deleteRoleDefinition(pendingDeleteRole.roleId, actorEmail);
+      await refreshRoles();
+      setPendingDeleteRole(null);
+      setSelectedRoleId('hr_manager');
+      setNotice(
+        language === 'zh'
+          ? `已删除自定义角色「${pendingDeleteRole.name}」。`
+          : `Deleted custom role "${pendingDeleteRole.name}".`
+      );
+    } catch (err: any) {
+      console.error(err);
+      setErrorMsg(err?.message || 'Failed to delete role.');
+    } finally {
+      setDeletingRoleId(null);
     }
   };
 
@@ -742,9 +826,17 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
     (a) => !isBootstrapAdminEmail(a.email)
   );
 
+  const adminCountByRole = useMemo(() => {
+    const counts: Record<string, number> = { superadmin: 1 };
+    for (const a of configuredAdmins) {
+      counts[a.role] = (counts[a.role] || 0) + 1;
+    }
+    return counts;
+  }, [configuredAdmins]);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/65 backdrop-blur-xs">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
@@ -758,6 +850,50 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
             <X className="w-5 h-5" />
           </button>
         </div>
+
+        {/* Subheader Tabs (Super Admin only) */}
+        {isSuperAdmin && (
+          <div className="px-6 pt-3 pb-0 bg-slate-50 border-b border-slate-200 flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="admin-tab-accounts"
+              onClick={() => {
+                setActiveModalTab('accounts');
+                setErrorMsg(null);
+              }}
+              className={`flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold border-b-2 transition ${
+                activeModalTab === 'accounts'
+                  ? 'border-blue-600 text-blue-700 bg-white rounded-t-lg'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" />
+              <span>{language === 'zh' ? '管理员账号分配' : 'Authorized Accounts'}</span>
+              <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-200 text-slate-700">
+                {configuredAdmins.length + 1}
+              </span>
+            </button>
+            <button
+              type="button"
+              data-testid="admin-tab-roles"
+              onClick={() => {
+                setActiveModalTab('roles');
+                setErrorMsg(null);
+              }}
+              className={`flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold border-b-2 transition ${
+                activeModalTab === 'roles'
+                  ? 'border-blue-600 text-blue-700 bg-white rounded-t-lg'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span>{language === 'zh' ? '角色权限配置 (RBAC)' : 'Role Permissions'}</span>
+              <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-blue-100 text-blue-700">
+                {rolesList.length}
+              </span>
+            </button>
+          </div>
+        )}
 
         {/* Temporary 2-second Toast Notification */}
         {copiedUrl && (
@@ -779,6 +915,22 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
             </div>
           ) : (
             <>
+              {errorMsg && (
+                <div className="bg-red-50 border border-red-200 text-red-800 p-3 rounded-xl text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              {notice && (
+                <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 p-3 rounded-xl text-xs flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>{notice}</span>
+                </div>
+              )}
+
+              {activeModalTab === 'accounts' ? (
+                <>
               {/* Deployed CMS Admin Login Link & Copy Link */}
               <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1071,20 +1223,6 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                 </div>
               </div>
 
-              {errorMsg && (
-                <div className="bg-red-50 border border-red-200 text-red-800 p-3 rounded-xl text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-                  <span>{errorMsg}</span>
-                </div>
-              )}
-
-              {notice && (
-                <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 p-3 rounded-xl text-xs flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>{notice}</span>
-                </div>
-              )}
-
               {issuedCredentials && (
                 <div
                   data-testid="issued-admin-credentials-card"
@@ -1227,23 +1365,31 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between pt-1">
-                  <div className="flex items-center gap-2">
-                    <label className="text-[11px] font-semibold text-slate-600">Role:</label>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <label className="text-[11px] font-semibold text-slate-600">
+                      {t.adminRole}:
+                    </label>
                     <select
                       value={newRole}
-                      onChange={(e) => {
-                        const nextRole = e.target.value as AdminRoleValue;
-                        setNewRole(nextRole);
-                        setNewPermissions(getDefaultPermissionsForRole(nextRole));
-                      }}
+                      onChange={(e) => setNewRole(e.target.value as AdminRoleValue)}
                       data-testid="new-admin-role-select"
-                      className="text-xs px-2 py-1 rounded border border-slate-300 bg-white"
+                      className="text-xs px-2.5 py-1 rounded-lg border border-slate-300 bg-white font-medium"
                     >
-                      <option value="hr_manager">{t.hrManager}</option>
-                      <option value="viewer">{t.viewer}</option>
-                      <option value="superadmin">{t.superadmin}</option>
+                      {rolesList.map((r) => (
+                        <option key={r.roleId} value={r.roleId}>
+                          {formatRoleDisplayName(r.roleId, rolesMap, language)}
+                        </option>
+                      ))}
                     </select>
+                    <button
+                      type="button"
+                      onClick={() => setActiveModalTab('roles')}
+                      data-testid="goto-role-permissions-link"
+                      className="text-[11px] font-semibold text-blue-700 hover:text-blue-900 hover:underline"
+                    >
+                      {language === 'zh' ? '配置角色权限 →' : 'Configure Role Permissions →'}
+                    </button>
                   </div>
 
                   <button
@@ -1256,39 +1402,6 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                     <span>{submitting ? 'Saving...' : language === 'zh' ? '保存并分配' : 'Add Admin'}</span>
                   </button>
                 </div>
-
-                {/* Permission Scopes */}
-                <div className="pt-1 border-t border-slate-200/80">
-                  <div className="text-[11px] font-semibold text-slate-600 mb-1.5">
-                    Assigned Permissions:
-                  </div>
-                  <div className="flex flex-wrap gap-3 text-[11px] text-slate-700">
-                    {ASSIGNABLE_PERMISSIONS.map((perm) => {
-                      const checked = newRole === 'superadmin' || newPermissions.includes(perm.id);
-                      const isLockedOutForViewer =
-                        newRole === 'viewer' && !VIEWER_ALLOWED_PERMISSIONS.includes(perm.id);
-                      return (
-                        <label key={perm.id} className="flex items-center gap-1.5 cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            data-testid={`new-admin-perm-${perm.id}`}
-                            disabled={newRole === 'superadmin' || isLockedOutForViewer}
-                            checked={isLockedOutForViewer ? false : checked}
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                setNewPermissions((prev) => Array.from(new Set([...prev, perm.id])));
-                              } else {
-                                setNewPermissions((prev) => prev.filter((p) => p !== perm.id));
-                              }
-                            }}
-                            className="rounded border-slate-300 text-blue-600"
-                          />
-                          <span>{perm.label}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
               </form>
 
               {/* List of Admins */}
@@ -1297,7 +1410,7 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                   Authorized Accounts ({configuredAdmins.length + 1})
                 </h4>
 
-                <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto border border-slate-200 rounded-xl">
+                <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto border border-slate-200 rounded-xl">
                   {/* Permanent Bootstrap Superadmin */}
                   <div className="p-3 bg-blue-50/50 flex items-center justify-between text-xs">
                     <div className="flex items-center gap-2.5 min-w-0">
@@ -1321,12 +1434,12 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                     configuredAdmins.map((a) => {
                       const isDisabled = a.status === 'disabled';
                       const isBusy = actionBusyId === a.email;
-                      const isEditingPerms = editingPermsEmail === a.email;
+                      const roleLabel = formatRoleDisplayName(a.role, rolesMap, language);
                       return (
                         <div
                           key={a.id || a.email}
                           data-testid={`admin-row-${a.email}`}
-                          className={`p-3 space-y-2.5 text-xs ${
+                          className={`p-3 text-xs ${
                             isDisabled ? 'bg-slate-50/90 opacity-80' : 'hover:bg-slate-50'
                           }`}
                         >
@@ -1347,10 +1460,7 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                                   </span>
                                 </div>
                                 <div className="text-[10px] text-slate-400 truncate">
-                                  {a.name || 'Admin'}
-                                  {a.role !== 'superadmin' && a.permissions?.includes('tax_settings')
-                                    ? ' • Tax & FX Settings'
-                                    : ''}
+                                  {a.name || 'Admin'} • {roleLabel}
                                 </div>
                               </div>
                             </div>
@@ -1360,31 +1470,19 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                                 value={a.role}
                                 disabled={isBusy}
                                 onChange={(e) => handleRoleChange(a, e.target.value as AdminRoleValue)}
+                                data-testid={`admin-role-select-${a.email}`}
                                 className="text-[11px] px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 disabled:opacity-50"
                                 aria-label={`Role for ${a.email}`}
                               >
-                                <option value="hr_manager">{t.hrManager}</option>
-                                <option value="viewer">{t.viewer}</option>
-                                <option value="superadmin">{t.superadmin}</option>
+                                {rolesList.map((r) => (
+                                  <option key={r.roleId} value={r.roleId}>
+                                    {formatRoleDisplayName(r.roleId, rolesMap, language)}
+                                  </option>
+                                ))}
+                                {!rolesMap[a.role] && (
+                                  <option value={a.role}>{a.role}</option>
+                                )}
                               </select>
-
-                              {a.role !== 'superadmin' && (
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => handleOpenEditPermissions(a)}
-                                  data-testid={`edit-admin-permissions-${a.email}`}
-                                  className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-semibold transition disabled:opacity-50 ${
-                                    isEditingPerms
-                                      ? 'border-blue-600 bg-blue-600 text-white'
-                                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
-                                  }`}
-                                  title={language === 'zh' ? '分配或修改管理员权限' : 'Edit Assigned Permissions'}
-                                >
-                                  <ShieldCheck className="w-3 h-3" />
-                                  <span>{language === 'zh' ? '权限' : 'Permissions'}</span>
-                                </button>
-                              )}
 
                               {!isDemoMode && (
                                 <button
@@ -1429,66 +1527,370 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                               </button>
                             </div>
                           </div>
-
-                          {isEditingPerms && a.role !== 'superadmin' && (
-                            <div
-                              data-testid={`admin-permissions-editor-${a.email}`}
-                              className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2.5"
-                            >
-                              <div className="text-[11px] font-semibold text-slate-700">
-                                {language === 'zh' ? `编辑 ${a.email} 的权限：` : `Assigned Permissions for ${a.email}:`}
-                              </div>
-                              <div className="flex flex-wrap gap-3 text-[11px] text-slate-700">
-                                {ASSIGNABLE_PERMISSIONS.map((perm) => {
-                                  const isLockedOutForViewer =
-                                    a.role === 'viewer' && !VIEWER_ALLOWED_PERMISSIONS.includes(perm.id);
-                                  const checked = !isLockedOutForViewer && editingPermissions.includes(perm.id);
-                                  return (
-                                    <label key={perm.id} className="flex items-center gap-1.5 cursor-pointer select-none">
-                                      <input
-                                        type="checkbox"
-                                        data-testid={`edit-admin-perm-${a.email}-${perm.id}`}
-                                        disabled={isLockedOutForViewer || isBusy}
-                                        checked={checked}
-                                        onChange={(e) => {
-                                          if (e.target.checked) {
-                                            setEditingPermissions((prev) => Array.from(new Set([...prev, perm.id])));
-                                          } else {
-                                            setEditingPermissions((prev) => prev.filter((p) => p !== perm.id));
-                                          }
-                                        }}
-                                        className="rounded border-slate-300 text-blue-600"
-                                      />
-                                      <span>{perm.label}</span>
-                                    </label>
-                                  );
-                                })}
-                              </div>
-                              <div className="flex items-center justify-end gap-2 pt-1">
-                                <button
-                                  type="button"
-                                  onClick={() => setEditingPermsEmail(null)}
-                                  className="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-[11px] font-semibold hover:bg-slate-100"
-                                >
-                                  {language === 'zh' ? '取消' : 'Cancel'}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  data-testid={`save-admin-permissions-${a.email}`}
-                                  onClick={() => handleSaveAdminPermissions(a)}
-                                  className="px-3 py-1 rounded bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold disabled:opacity-50"
-                                >
-                                  {isBusy ? 'Saving...' : language === 'zh' ? '保存权限' : 'Save Permissions'}
-                                </button>
-                              </div>
-                            </div>
-                          )}
                         </div>
                       );
                     })}
                 </div>
               </div>
+                </>
+              ) : (
+                /* Centralized Role Permissions Management Panel (RBAC) */
+                <div data-testid="role-permissions-panel" className="space-y-4">
+                  <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3 text-xs text-blue-950 flex items-start justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <Shield className="w-4 h-4 text-blue-600" />
+                        <span>
+                          {language === 'zh'
+                            ? '基于角色的集中权限管理 (RBAC)'
+                            : 'Centralized Role-Based Access Control (RBAC)'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-blue-900/80">
+                        {language === 'zh'
+                          ? '在这里统一配置每个角色可访问的模块（含税率与汇率设置）。更改管理员角色或角色权限后，系统会立即自动生效。'
+                          : 'Configure module permissions once per Role (including Tax & FX Settings). Assigning or changing an admin’s Role updates their permissions automatically.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="create-new-role-btn"
+                      onClick={() => {
+                        setIsCreatingRole((prev) => !prev);
+                        setErrorMsg(null);
+                      }}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold shrink-0 transition"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{language === 'zh' ? '新建角色' : 'New Role'}</span>
+                    </button>
+                  </div>
+
+                  {/* Create New Custom Role Form */}
+                  {isCreatingRole && (
+                    <form
+                      onSubmit={handleCreateCustomRole}
+                      data-testid="create-role-form"
+                      className="bg-slate-50 border border-blue-200 rounded-xl p-4 space-y-3 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <h4 className="font-bold text-slate-900">
+                          {language === 'zh' ? '创建自定义角色' : 'Create New Role'}
+                        </h4>
+                        <button
+                          type="button"
+                          onClick={() => setIsCreatingRole(false)}
+                          className="text-slate-400 hover:text-slate-700"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            {language === 'zh' ? '角色名称' : 'Role Name'}
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={newRoleNameInput}
+                            onChange={(e) => setNewRoleNameInput(e.target.value)}
+                            placeholder="e.g. Finance Reviewer"
+                            data-testid="new-role-name-input"
+                            className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 bg-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            {language === 'zh' ? '角色说明 (可选)' : 'Description (optional)'}
+                          </label>
+                          <input
+                            type="text"
+                            value={newRoleDescInput}
+                            onChange={(e) => setNewRoleDescInput(e.target.value)}
+                            placeholder="e.g. Payroll & Tax Settings operator"
+                            data-testid="new-role-desc-input"
+                            className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 bg-white"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={newRoleReadOnlyInput}
+                            onChange={(e) => setNewRoleReadOnlyInput(e.target.checked)}
+                            data-testid="new-role-readonly-checkbox"
+                            className="rounded border-slate-300 text-blue-600"
+                          />
+                          <span>
+                            {language === 'zh'
+                              ? '只读角色（禁止所有新增/修改/删除/发送操作）'
+                              : 'Read-Only Role (blocks create/edit/delete/send actions)'}
+                          </span>
+                        </label>
+                        <button
+                          type="submit"
+                          disabled={savingRole}
+                          data-testid="submit-create-role-btn"
+                          className="px-3.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-semibold disabled:opacity-50"
+                        >
+                          {savingRole
+                            ? language === 'zh' ? '创建中...' : 'Creating...'
+                            : language === 'zh' ? '创建角色' : 'Create Role'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {/* In-Modal Delete Role Confirmation Bar */}
+                  {pendingDeleteRole && (
+                    <div
+                      data-testid="confirm-delete-role-panel"
+                      className="bg-red-50 border border-red-300 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="text-red-900">
+                        <div className="font-bold">
+                          {language === 'zh' ? '确认删除该自定义角色？' : 'Delete custom role?'}
+                        </div>
+                        <div className="text-red-700 mt-0.5">
+                          <span className="font-semibold">{pendingDeleteRole.name}</span> ({pendingDeleteRole.roleId})
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setPendingDeleteRole(null)}
+                          className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50"
+                        >
+                          {t.cancel}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleConfirmDeleteRole}
+                          disabled={deletingRoleId === pendingDeleteRole.roleId}
+                          data-testid="confirm-delete-role-btn"
+                          className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold disabled:opacity-50"
+                        >
+                          {deletingRoleId === pendingDeleteRole.roleId
+                            ? 'Deleting...'
+                            : language === 'zh' ? '确认删除' : 'Confirm Delete'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Role Selector Grid + Selected Role Permissions Editor */}
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                    {/* Left: Role List */}
+                    <div className="md:col-span-4 space-y-1.5">
+                      <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider px-1">
+                        {language === 'zh' ? '角色列表' : 'Roles'}
+                      </div>
+                      <div className="space-y-1.5">
+                        {rolesList.map((role) => {
+                          const isSelected = selectedRoleDef?.roleId === role.roleId;
+                          const count = adminCountByRole[role.roleId] || 0;
+                          const displayName = formatRoleDisplayName(role.roleId, rolesMap, language);
+                          return (
+                            <button
+                              key={role.roleId}
+                              type="button"
+                              data-testid={`select-role-${role.roleId}`}
+                              onClick={() => {
+                                setSelectedRoleId(role.roleId);
+                                setErrorMsg(null);
+                              }}
+                              className={`w-full text-left px-3 py-2.5 rounded-xl border text-xs transition ${
+                                isSelected
+                                  ? 'border-blue-600 bg-blue-50/90 text-blue-950 shadow-xs'
+                                  : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="font-bold truncate">{displayName}</span>
+                                {role.roleId === 'superadmin' && (
+                                  <Lock className="w-3 h-3 text-blue-600 shrink-0" />
+                                )}
+                              </div>
+                              <div className="flex items-center justify-between text-[10px] text-slate-500 mt-1">
+                                <span>
+                                  {role.roleId === 'superadmin'
+                                    ? language === 'zh' ? '全部权限' : 'Full Access'
+                                    : `${role.permissions.length} ${language === 'zh' ? '项权限' : 'perms'}`}
+                                </span>
+                                <span>
+                                  {count} {language === 'zh' ? '人' : count === 1 ? 'admin' : 'admins'}
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Right: Selected Role Editor */}
+                    {selectedRoleDef && (
+                      <form
+                        onSubmit={handleSaveRoleConfig}
+                        data-testid={`role-editor-${selectedRoleDef.roleId}`}
+                        className="md:col-span-8 bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3.5 text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-bold text-sm text-slate-900">
+                                {formatRoleDisplayName(selectedRoleDef.roleId, rolesMap, language)}
+                              </span>
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200 text-slate-700">
+                                {selectedRoleDef.roleId}
+                              </span>
+                              {selectedRoleDef.isReadOnly && (
+                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                                  {language === 'zh' ? '只读' : 'Read-Only'}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-500">
+                              {selectedRoleDef.description || (language === 'zh' ? '自定义角色权限配置' : 'Custom role permissions')}
+                            </p>
+                          </div>
+
+                          {!isSystemRoleId(selectedRoleDef.roleId) && (
+                            <button
+                              type="button"
+                              disabled={(adminCountByRole[selectedRoleDef.roleId] || 0) > 0}
+                              onClick={() => setPendingDeleteRole(selectedRoleDef)}
+                              data-testid={`delete-role-btn-${selectedRoleDef.roleId}`}
+                              className="flex items-center gap-1 px-2 py-1 rounded border border-red-200 bg-white text-red-600 hover:bg-red-50 text-[11px] font-semibold disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                              title={
+                                (adminCountByRole[selectedRoleDef.roleId] || 0) > 0
+                                  ? language === 'zh'
+                                    ? '请先将该角色下的管理员切换为其他角色后再删除'
+                                    : 'Reassign admins off this role before deleting'
+                                  : language === 'zh' ? '删除此角色' : 'Delete Role'
+                              }
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>{language === 'zh' ? '删除角色' : 'Delete'}</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {selectedRoleDef.roleId === 'superadmin' && (
+                          <div className="bg-blue-100/70 border border-blue-200 text-blue-900 rounded-lg px-3 py-2 text-[11px] flex items-center gap-2">
+                            <Lock className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                            <span>
+                              {language === 'zh'
+                                ? '超级管理员永久拥有系统全部模块与角色管理权限（不可降权）。'
+                                : 'Super Admin permanently retains full access to all CMS modules and role settings.'}
+                            </span>
+                          </div>
+                        )}
+
+                        {selectedRoleDef.roleId !== 'superadmin' && !isSystemRoleId(selectedRoleDef.roleId) && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                                {language === 'zh' ? '角色名称' : 'Role Name'}
+                              </label>
+                              <input
+                                type="text"
+                                value={draftRoleName}
+                                onChange={(e) => setDraftRoleName(e.target.value)}
+                                className="w-full px-2.5 py-1 text-xs rounded-lg border border-slate-300 bg-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                                {language === 'zh' ? '角色说明' : 'Description'}
+                              </label>
+                              <input
+                                type="text"
+                                value={draftRoleDescription}
+                                onChange={(e) => setDraftRoleDescription(e.target.value)}
+                                className="w-full px-2.5 py-1 text-xs rounded-lg border border-slate-300 bg-white"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="space-y-2">
+                          <div className="text-[11px] font-bold text-slate-700">
+                            {language === 'zh' ? '模块访问与操作权限：' : 'Module Permissions:'}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {CMS_PERMISSIONS.map((perm) => {
+                              const isSuper = selectedRoleDef.roleId === 'superadmin';
+                              const isLockedOutForReadOnly =
+                                !isSuper &&
+                                (draftRoleReadOnly || selectedRoleDef.roleId === 'viewer') &&
+                                !VIEWER_ALLOWED_PERMISSIONS.includes(perm.id);
+                              const checked =
+                                isSuper || (!isLockedOutForReadOnly && draftRolePermissions.includes(perm.id));
+
+                              return (
+                                <label
+                                  key={perm.id}
+                                  className={`flex items-start gap-2 p-2 rounded-lg border text-[11px] transition ${
+                                    isSuper || isLockedOutForReadOnly
+                                      ? 'bg-slate-100/80 border-slate-200 text-slate-500 cursor-not-allowed'
+                                      : checked
+                                      ? 'bg-white border-blue-300 text-slate-900 cursor-pointer'
+                                      : 'bg-white border-slate-200 text-slate-700 cursor-pointer hover:border-slate-300'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    data-testid={`role-perm-${selectedRoleDef.roleId}-${perm.id}`}
+                                    disabled={isSuper || isLockedOutForReadOnly || savingRole}
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      if (e.target.checked) {
+                                        setDraftRolePermissions((prev) =>
+                                          Array.from(new Set([...prev, perm.id]))
+                                        );
+                                      } else {
+                                        setDraftRolePermissions((prev) =>
+                                          prev.filter((p) => p !== perm.id)
+                                        );
+                                      }
+                                    }}
+                                    className="mt-0.5 rounded border-slate-300 text-blue-600"
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="font-semibold">
+                                      {language === 'zh' ? perm.labelZh : perm.label}
+                                    </div>
+                                    <div className="text-[10px] text-slate-500 leading-snug">
+                                      {language === 'zh' ? perm.descriptionZh : perm.description}
+                                    </div>
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {selectedRoleDef.roleId !== 'superadmin' && (
+                          <div className="flex items-center justify-end pt-2 border-t border-slate-200">
+                            <button
+                              type="submit"
+                              disabled={savingRole}
+                              data-testid="save-role-permissions-btn"
+                              className="px-4 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold shadow-xs transition disabled:opacity-50"
+                            >
+                              {savingRole
+                                ? language === 'zh' ? '保存中...' : 'Saving...'
+                                : language === 'zh' ? '保存角色权限' : 'Save Role Permissions'}
+                            </button>
+                          </div>
+                        )}
+                      </form>
+                    )}
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>

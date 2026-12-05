@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   User,
   signInWithEmailAndPassword,
@@ -15,11 +15,18 @@ import {
   BOOTSTRAP_ADMIN_EMAIL,
   isBootstrapAdminEmail,
   ensureBootstrapAdminRecord,
-  getDefaultPermissionsForRole,
+  getRoles,
   subscribeOwnAdminProfile,
+  subscribeRoles,
 } from '../services/db';
+import {
+  buildRolesMap,
+  getSortedRolesList,
+  normalizeRoleId,
+  resolveEffectivePermissionsForRole,
+} from '../utils/rbac';
 
-import { AdminRoleValue } from '../types';
+import { AdminRoleValue, RoleDefinition } from '../types';
 
 export type AdminRole = AdminRoleValue | null;
 
@@ -55,7 +62,11 @@ interface AuthContextType {
   isDisabled: boolean;
   isEmailUnverified: boolean;
   adminRole: AdminRole;
+  adminRoleName: string;
   adminPermissions: string[];
+  rolesMap: Record<string, RoleDefinition>;
+  rolesList: RoleDefinition[];
+  refreshRoles: () => Promise<void>;
   hasPermission: (perm: string) => boolean;
   isSuperAdmin: boolean;
   isViewer: boolean;
@@ -71,6 +82,8 @@ interface AuthContextType {
   bootstrapEmail: string;
 }
 
+const defaultRolesMap = buildRolesMap();
+
 const AuthContext = createContext<AuthContextType>({
   user: null,
   loading: true,
@@ -78,7 +91,11 @@ const AuthContext = createContext<AuthContextType>({
   isDisabled: false,
   isEmailUnverified: false,
   adminRole: null,
+  adminRoleName: '',
   adminPermissions: [],
+  rolesMap: defaultRolesMap,
+  rolesList: getSortedRolesList(defaultRolesMap),
+  refreshRoles: async () => {},
   hasPermission: () => false,
   isSuperAdmin: false,
   isViewer: false,
@@ -101,10 +118,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isDisabled, setIsDisabled] = useState(false);
   const [isEmailUnverified, setIsEmailUnverified] = useState(false);
   const [adminRole, setAdminRole] = useState<AdminRole>(null);
-  const [adminPermissions, setAdminPermissions] = useState<string[]>([]);
+  const [rolesMap, setRolesMap] = useState<Record<string, RoleDefinition>>(() => buildRolesMap());
+  const [demoPermsOverride, setDemoPermsOverride] = useState<string[] | null>(null);
   const [isAdminChecking, setIsAdminChecking] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const profileUnsubRef = useRef<(() => void) | null>(null);
+  const rolesUnsubRef = useRef<(() => void) | null>(null);
+
+  const refreshRoles = useCallback(async () => {
+    try {
+      const loaded = await getRoles();
+      setRolesMap(buildRolesMap(loaded));
+    } catch {
+      // Keep existing rolesMap on transient read failures
+    }
+  }, []);
+
+  const attachRolesListener = useCallback(() => {
+    if (rolesUnsubRef.current) {
+      rolesUnsubRef.current();
+      rolesUnsubRef.current = null;
+    }
+    rolesUnsubRef.current = subscribeRoles((roles) => {
+      setRolesMap(buildRolesMap(roles));
+    });
+  }, []);
 
   const attachProfileListener = (currentUser: User) => {
     if (profileUnsubRef.current) {
@@ -117,7 +155,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsDisabled(false);
       setIsEmailUnverified(false);
       setAdminRole(null);
-      setAdminPermissions([]);
       setIsAdminChecking(false);
       setLoading(false);
       return;
@@ -133,7 +170,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsDisabled(false);
       setIsEmailUnverified(true);
       setAdminRole(null);
-      setAdminPermissions([]);
       setIsAdminChecking(false);
       setLoading(false);
       return;
@@ -161,7 +197,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setIsDisabled(false);
           setIsEmailUnverified(true);
           setAdminRole(null);
-          setAdminPermissions([]);
           setIsAdminChecking(false);
           setLoading(false);
           return;
@@ -172,7 +207,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setIsDisabled(false);
           setIsEmailUnverified(true);
           setAdminRole(null);
-          setAdminPermissions([]);
           setIsAdminChecking(false);
           setLoading(false);
           return;
@@ -181,16 +215,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setIsEmailUnverified(false);
         setIsAuthorized(profile.isAuthorized);
         setIsDisabled(Boolean(profile.isDisabled));
-        setAdminRole(profile.role);
-        if (profile.isAuthorized && profile.role) {
-          const perms =
-            Array.isArray(profile.admin?.permissions) && profile.admin.permissions.length > 0
-              ? profile.admin.permissions
-              : getDefaultPermissionsForRole(profile.role);
-          setAdminPermissions(perms);
-        } else {
-          setAdminPermissions([]);
-        }
+        setAdminRole(profile.isAuthorized ? profile.role : null);
         setIsAdminChecking(false);
         setLoading(false);
       },
@@ -200,18 +225,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setIsAuthorized(true);
           setIsDisabled(false);
           setAdminRole('superadmin');
-          setAdminPermissions(getDefaultPermissionsForRole('superadmin'));
         } else if (!currentUser.emailVerified) {
           setIsAuthorized(false);
           setIsDisabled(false);
           setIsEmailUnverified(true);
           setAdminRole(null);
-          setAdminPermissions([]);
         } else {
           setIsAuthorized(false);
           setIsDisabled(false);
           setAdminRole(null);
-          setAdminPermissions([]);
         }
         setIsAdminChecking(false);
         setLoading(false);
@@ -220,30 +242,55 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   useEffect(() => {
+    if (isAuthorized && auth.currentUser) {
+      attachRolesListener();
+      return () => {
+        if (rolesUnsubRef.current) {
+          rolesUnsubRef.current();
+          rolesUnsubRef.current = null;
+        }
+      };
+    }
+    if (rolesUnsubRef.current) {
+      rolesUnsubRef.current();
+      rolesUnsubRef.current = null;
+    }
+    return undefined;
+  }, [isAuthorized, attachRolesListener]);
+
+  useEffect(() => {
     testConnection();
 
-    // Support ?demo_admin=1 (and optional ?demo_role=hr_manager|viewer) for automated visual testing
+    // Support ?demo_admin=1 (and optional ?demo_role=hr_manager|hr_staff|viewer) for automated visual testing
     if (typeof window !== 'undefined' && window.location.search.includes('demo_admin=1')) {
       const params = new URLSearchParams(window.location.search);
       const demoRoleParam = params.get('demo_role');
-      const role: AdminRole =
-        demoRoleParam === 'hr_manager'
-          ? 'hr_manager'
-          : demoRoleParam === 'viewer'
-          ? 'viewer'
-          : 'superadmin';
+      const role: AdminRole = demoRoleParam ? normalizeRoleId(demoRoleParam) : 'superadmin';
       const demoEmail =
         role === 'hr_manager'
           ? 'hr.manager@primeway.demo'
+          : role === 'hr_staff'
+          ? 'hr.staff@primeway.demo'
           : role === 'viewer'
           ? 'viewer@primeway.demo'
-          : BOOTSTRAP_ADMIN_EMAIL;
+          : role === 'superadmin'
+          ? BOOTSTRAP_ADMIN_EMAIL
+          : `${role}@primeway.demo`;
       const mockAdminUser = {
-        uid: role === 'hr_manager' ? 'test_hr_manager_uid' : role === 'viewer' ? 'test_viewer_uid' : 'test_superadmin_uid',
+        uid:
+          role === 'hr_manager'
+            ? 'test_hr_manager_uid'
+            : role === 'hr_staff'
+            ? 'test_hr_staff_uid'
+            : role === 'viewer'
+            ? 'test_viewer_uid'
+            : 'test_superadmin_uid',
         email: demoEmail,
         displayName:
           role === 'hr_manager'
             ? 'HR Manager (Demo)'
+            : role === 'hr_staff'
+            ? 'HR Staff (Demo)'
             : role === 'viewer'
             ? 'Auditor Viewer (Read-Only)'
             : 'HR Superadmin (Verified)',
@@ -258,12 +305,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsDisabled(false);
       setIsEmailUnverified(false);
       const demoPermsParam = params.get('demo_perms');
-      const resolvedPerms =
-        demoPermsParam !== null
-          ? demoPermsParam.split(',').map((s) => s.trim()).filter(Boolean)
-          : getDefaultPermissionsForRole(role);
+      if (demoPermsParam !== null) {
+        setDemoPermsOverride(demoPermsParam.split(',').map((s) => s.trim()).filter(Boolean));
+      } else {
+        setDemoPermsOverride(null);
+      }
       setAdminRole(role);
-      setAdminPermissions(resolvedPerms);
+      refreshRoles();
       setIsAdminChecking(false);
       setLoading(false);
       return;
@@ -285,7 +333,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setIsDisabled(false);
         setIsEmailUnverified(false);
         setAdminRole(null);
-        setAdminPermissions([]);
         setIsAdminChecking(false);
         setLoading(false);
       }
@@ -296,9 +343,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         profileUnsubRef.current();
         profileUnsubRef.current = null;
       }
+      if (rolesUnsubRef.current) {
+        rolesUnsubRef.current();
+        rolesUnsubRef.current = null;
+      }
       unsubscribeAuth();
     };
-  }, []);
+  }, [refreshRoles]);
 
   const signInWithEmail = async (email: string, password: string) => {
     setAuthError(null);
@@ -380,10 +431,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         profileUnsubRef.current();
         profileUnsubRef.current = null;
       }
+      if (rolesUnsubRef.current) {
+        rolesUnsubRef.current();
+        rolesUnsubRef.current = null;
+      }
       if (typeof window !== 'undefined' && window.location.search.includes('demo_admin=1')) {
         const url = new URL(window.location.href);
         url.searchParams.delete('demo_admin');
         url.searchParams.delete('demo_role');
+        url.searchParams.delete('demo_perms');
         window.history.replaceState({}, '', url.pathname + (url.search ? url.search : ''));
       }
       await fbSignOut(auth);
@@ -392,15 +448,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsDisabled(false);
       setIsEmailUnverified(false);
       setAdminRole(null);
-      setAdminPermissions([]);
+      setDemoPermsOverride(null);
       setAuthError(null);
     } catch (err: unknown) {
       console.error('Sign-out error:', err);
     }
   };
 
-  const isSuperAdmin = adminRole === 'superadmin';
-  const isViewer = adminRole === 'viewer';
+  const effectiveRoleInfo = useMemo(
+    () => resolveEffectivePermissionsForRole(isAuthorized ? adminRole : null, rolesMap),
+    [isAuthorized, adminRole, rolesMap]
+  );
+
+  const rolesList = useMemo(() => getSortedRolesList(rolesMap), [rolesMap]);
+
+  const adminPermissions = useMemo(() => {
+    if (!isAuthorized) return [];
+    if (demoPermsOverride !== null) return demoPermsOverride;
+    return effectiveRoleInfo.permissions;
+  }, [isAuthorized, demoPermsOverride, effectiveRoleInfo.permissions]);
+
+  const isSuperAdmin = isAuthorized && effectiveRoleInfo.isSuperAdmin;
+  const isViewer = isAuthorized && (adminRole === 'viewer' || effectiveRoleInfo.isReadOnly);
+
   const hasPermission = (perm: string): boolean => {
     if (!isAuthorized) return false;
     if (isSuperAdmin) return true;
@@ -416,7 +486,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isDisabled,
         isEmailUnverified,
         adminRole,
+        adminRoleName: effectiveRoleInfo.roleName,
         adminPermissions,
+        rolesMap,
+        rolesList,
+        refreshRoles,
         hasPermission,
         isSuperAdmin,
         isViewer,

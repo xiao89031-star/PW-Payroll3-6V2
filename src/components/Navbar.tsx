@@ -2,6 +2,7 @@ import React from 'react';
 import { useAuth } from '../context/AuthContext';
 import { Language } from '../types';
 import { translations } from '../i18n/translations';
+import { formatRoleDisplayName } from '../utils/rbac';
 import {
   Building2,
   Globe,
@@ -27,7 +28,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenHelp,
   onOpenTelegram,
 }) => {
-  const { user, signOut, isSuperAdmin, isViewer } = useAuth();
+  const { user, signOut, isSuperAdmin, adminRole, rolesMap } = useAuth();
   const t = translations[language];
 
   const isSuperadmin = isSuperAdmin;
@@ -126,7 +127,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </div>
                 <div className="text-[11px] text-blue-400 flex items-center gap-1" data-testid="navbar-role-label">
                   <UserCheck className="w-3 h-3 inline" />
-                  {isSuperadmin ? t.superadmin : isViewer ? t.viewer : t.hrManager}
+                  {formatRoleDisplayName(adminRole, rolesMap, language)}
                 </div>
               </div>
 

@@ -10,12 +10,89 @@ import {
 } from './telegramHelpers';
 import { processTelegramUpdate, resetTelegramRuntimeMemoryForTests } from '../../server';
 import { getDefaultPermissionsForRole } from '../services/db';
-import { HrContactSettings, PayrollRecord } from '../types';
+import {
+  buildRolesMap,
+  resolveEffectivePermissionsForRole,
+  sanitizeRolePermissions,
+} from './rbac';
+import { HrContactSettings, PayrollRecord, RoleDefinition } from '../types';
 
 test('Role defaults include tax_settings only for superadmin by default', () => {
   assert.ok(getDefaultPermissionsForRole('superadmin').includes('tax_settings'));
   assert.ok(!getDefaultPermissionsForRole('hr_manager').includes('tax_settings'));
+  assert.ok(!getDefaultPermissionsForRole('hr_staff').includes('tax_settings'));
   assert.ok(!getDefaultPermissionsForRole('viewer').includes('tax_settings'));
+});
+
+test('Centralized RBAC resolves role permissions dynamically and removes individual admin permission UI', () => {
+  const customRoles: RoleDefinition[] = [
+    {
+      roleId: 'hr_manager',
+      name: 'HR Manager',
+      permissions: ['employees', 'payroll', 'tax_settings', 'telegram_send'],
+      isSystem: true,
+      isReadOnly: false,
+    },
+    {
+      roleId: 'finance_reviewer',
+      name: 'Finance Reviewer',
+      permissions: ['payroll', 'tax_settings', 'audit_logs'],
+      isSystem: false,
+      isReadOnly: false,
+    },
+    {
+      roleId: 'custom_auditor',
+      name: 'Custom Auditor',
+      permissions: ['employees', 'payroll', 'tax_settings', 'leave_approve'],
+      isSystem: false,
+      isReadOnly: true,
+    },
+  ];
+  const map = buildRolesMap(customRoles);
+
+  // HR Manager dynamically inherits tax_settings when Role config enables it
+  const hrMgr = resolveEffectivePermissionsForRole('hr_manager', map);
+  assert.equal(hrMgr.isSuperAdmin, false);
+  assert.equal(hrMgr.isReadOnly, false);
+  assert.ok(hrMgr.permissions.includes('tax_settings'));
+
+  // HR Staff still uses default hr_staff role permissions without tax_settings
+  const hrStaff = resolveEffectivePermissionsForRole('hr_staff', map);
+  assert.ok(hrStaff.permissions.includes('employees'));
+  assert.ok(hrStaff.permissions.includes('payroll'));
+  assert.ok(!hrStaff.permissions.includes('tax_settings'));
+
+  // Custom non-readonly role resolves its configured permissions
+  const finReviewer = resolveEffectivePermissionsForRole('finance_reviewer', map);
+  assert.equal(finReviewer.roleName, 'Finance Reviewer');
+  assert.deepStrictEqual(finReviewer.permissions, ['payroll', 'tax_settings', 'audit_logs']);
+
+  // Read-only custom role strips write scopes like tax_settings and leave_approve
+  const auditor = resolveEffectivePermissionsForRole('custom_auditor', map);
+  assert.equal(auditor.isReadOnly, true);
+  assert.ok(!auditor.permissions.includes('tax_settings'));
+  assert.ok(!auditor.permissions.includes('leave_approve'));
+  assert.ok(auditor.permissions.includes('employees'));
+
+  // Super Admin always retains full access regardless of overrides
+  assert.ok(sanitizeRolePermissions('superadmin', []).includes('tax_settings'));
+
+  // Unknown/deleted role fails closed
+  const deletedRole = resolveEffectivePermissionsForRole('deleted_custom_role', map);
+  assert.deepStrictEqual(deletedRole.permissions, []);
+
+  // Verify AdminAllowlistModal.tsx removes per-admin individual permission controls and uses centralized RBAC
+  const modalSource = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/AdminAllowlistModal.tsx'),
+    'utf-8'
+  );
+  assert.equal(modalSource.includes('edit-admin-permissions-'), false);
+  assert.equal(modalSource.includes('admin-permissions-editor-'), false);
+  assert.equal(modalSource.includes('new-admin-perm-'), false);
+  assert.equal(modalSource.includes('handleSaveAdminPermissions'), false);
+  assert.ok(modalSource.includes('role-permissions-panel'));
+  assert.ok(modalSource.includes('admin-tab-roles'));
+  assert.ok(modalSource.includes('admin-role-select-'));
 });
 
 test('Telegram contact buttons dynamically mirror CMS Contact Display Name and hide when disabled', async () => {

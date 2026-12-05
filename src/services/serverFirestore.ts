@@ -12,6 +12,7 @@ import {
   HrContactSettings,
   Admin,
   AdminRoleValue,
+  RoleDefinition,
   AuditLog,
   MessageLog,
   ConfirmationRecord,
@@ -26,6 +27,18 @@ import {
   DEFAULT_PAYROLL_TAX_SETTINGS,
   normalizePayrollTaxSettings,
 } from '../utils/payrollTaxEngine';
+import {
+  ALL_SUPERADMIN_PERMISSIONS,
+  DEFAULT_HR_MANAGER_PERMISSIONS,
+  DEFAULT_HR_STAFF_PERMISSIONS,
+  DEFAULT_VIEWER_PERMISSIONS,
+  buildRolesMap,
+  getSortedRolesList,
+  isSystemRoleId,
+  normalizeRoleId,
+  resolveEffectivePermissionsForRole,
+  sanitizeRolePermissions,
+} from '../utils/rbac';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -344,49 +357,118 @@ export async function getAdminFromFirestore(
 }
 
 /**
- * Verifies a Firebase ID token from the Authorization header.
- * Confirms verified Google email AND membership in Firestore /admins collection (or bootstrap superadmin).
+ * Verifies a Firebase ID token and resolves permissions strictly from centralized RBAC role definitions.
  */
-export const ALL_SUPERADMIN_PERMISSIONS = [
-  'employees',
-  'payroll',
-  'tax_settings',
-  'telegram_send',
-  'telegram_settings',
-  'admin_manage',
-  'audit_logs',
-  'leave_view',
-  'leave_requests',
-  'leave_approve',
-  'leave_adjust',
-  'leave_policies',
-  'leave_expire',
-];
+export {
+  ALL_SUPERADMIN_PERMISSIONS,
+  DEFAULT_HR_MANAGER_PERMISSIONS,
+  DEFAULT_HR_STAFF_PERMISSIONS,
+  DEFAULT_VIEWER_PERMISSIONS,
+};
 
-export const DEFAULT_HR_MANAGER_PERMISSIONS = [
-  'employees',
-  'payroll',
-  'telegram_send',
-  'audit_logs',
-  'leave_view',
-  'leave_requests',
-];
+export async function getRoleDefinitionFromFirestore(
+  roleId: string,
+  idToken?: string
+): Promise<RoleDefinition | null> {
+  const normalizedRole = normalizeRoleId(roleId);
+  if (!normalizedRole || !idToken) return null;
+  const url = `${FIRESTORE_BASE_URL}/roles/${encodeURIComponent(normalizedRole)}`;
+  try {
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (res.status === 404 || !res.ok) {
+      return null;
+    }
+    const doc = await res.json();
+    return parseFirestoreDoc<RoleDefinition>(doc);
+  } catch (err) {
+    console.warn(`[ServerFirestore] Error reading role '${normalizedRole}':`, err);
+    return null;
+  }
+}
 
-export const DEFAULT_VIEWER_PERMISSIONS = [
-  'employees',
-  'payroll',
-  'leave_view',
-  'audit_logs',
-];
+export async function getAllRolesFromFirestore(idToken: string): Promise<RoleDefinition[]> {
+  const remote = await listCollectionFromFirestore<RoleDefinition>('roles', idToken);
+  return getSortedRolesList(buildRolesMap(remote));
+}
+
+export async function saveRoleDefinitionToFirestore(
+  roleDef: RoleDefinition,
+  idToken: string
+): Promise<RoleDefinition> {
+  const roleId = normalizeRoleId(roleDef.roleId);
+  const isReadOnly = roleId === 'viewer' ? true : roleId === 'superadmin' ? false : Boolean(roleDef.isReadOnly);
+  const nowIso = new Date().toISOString();
+  const cleanPayload: RoleDefinition = {
+    roleId,
+    name: (roleDef.name || roleId).trim().slice(0, 80),
+    description: (roleDef.description || '').trim().slice(0, 300),
+    permissions: sanitizeRolePermissions(roleId, roleDef.permissions, isReadOnly),
+    isSystem: isSystemRoleId(roleId),
+    isReadOnly,
+    createdAt: roleDef.createdAt || nowIso,
+    updatedAt: nowIso,
+    ...(roleDef.updatedBy ? { updatedBy: roleDef.updatedBy.slice(0, 128) } : {}),
+  };
+
+  const fields: Record<string, any> = {};
+  for (const [k, v] of Object.entries(cleanPayload)) {
+    if (v !== undefined) {
+      fields[k] = toFirestoreValue(v);
+    }
+  }
+
+  const url = `${FIRESTORE_BASE_URL}/roles/${encodeURIComponent(roleId)}`;
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ fields }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text();
+    throw new Error(
+      `Firestore rejected Role update (HTTP ${res.status}): ${summarizeFirestoreHttpError(errBody)}`
+    );
+  }
+
+  return { ...cleanPayload, id: roleId };
+}
+
+export async function deleteRoleDefinitionFromFirestore(
+  roleId: string,
+  idToken: string
+): Promise<void> {
+  const normalizedRole = normalizeRoleId(roleId);
+  if (isSystemRoleId(normalizedRole)) {
+    throw new Error(`System role '${normalizedRole}' cannot be deleted.`);
+  }
+  const url = `${FIRESTORE_BASE_URL}/roles/${encodeURIComponent(normalizedRole)}`;
+  const res = await fetch(url, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  if (!res.ok && res.status !== 404) {
+    const errBody = await res.text();
+    throw new Error(
+      `Firestore rejected Role deletion (HTTP ${res.status}): ${summarizeFirestoreHttpError(errBody)}`
+    );
+  }
+}
 
 export function hasTaxSettingsPermission(authResult: {
   role?: AdminRoleValue | null;
   permissions?: string[];
   isAuthorized?: boolean;
+  isReadOnly?: boolean;
 }): boolean {
   if (!authResult?.isAuthorized) return false;
   if (authResult.role === 'superadmin') return true;
-  if (!authResult.role || authResult.role === 'viewer') return false;
+  if (!authResult.role || authResult.role === 'viewer' || authResult.isReadOnly) return false;
   return Array.isArray(authResult.permissions) && authResult.permissions.includes('tax_settings');
 }
 
@@ -397,11 +479,13 @@ export async function evaluateVerifiedAdminIdentity(params: {
   signInProvider?: string | null;
   idToken: string;
   lookupAdmin: (email: string, idToken: string, uid?: string) => Promise<Admin | null>;
+  lookupRole?: (roleId: string, idToken: string) => Promise<RoleDefinition | null>;
 }): Promise<{
   uid: string;
   email: string;
   role: AdminRoleValue;
   permissions: string[];
+  isReadOnly: boolean;
   idToken: string;
   isAuthorized: boolean;
 }> {
@@ -420,6 +504,7 @@ export async function evaluateVerifiedAdminIdentity(params: {
         email,
         role: 'superadmin',
         permissions: [...ALL_SUPERADMIN_PERMISSIONS],
+        isReadOnly: false,
         idToken: params.idToken,
         isAuthorized: true,
       };
@@ -433,6 +518,7 @@ export async function evaluateVerifiedAdminIdentity(params: {
           email,
           role: 'superadmin',
           permissions: [...ALL_SUPERADMIN_PERMISSIONS],
+          isReadOnly: false,
           idToken: params.idToken,
           isAuthorized: true,
         };
@@ -459,29 +545,31 @@ export async function evaluateVerifiedAdminIdentity(params: {
     throw new Error('Forbidden: A verified email address is required.');
   }
 
-  const role: AdminRoleValue =
-    adminRecord.role === 'superadmin'
-      ? 'superadmin'
-      : adminRecord.role === 'viewer'
-      ? 'viewer'
-      : 'hr_manager';
+  const role = normalizeRoleId(adminRecord.role);
+  if (role === 'superadmin') {
+    return {
+      uid: params.uid,
+      email,
+      role: 'superadmin',
+      permissions: [...ALL_SUPERADMIN_PERMISSIONS],
+      isReadOnly: false,
+      idToken: params.idToken,
+      isAuthorized: true,
+    };
+  }
 
-  const defaultPerms =
-    role === 'superadmin'
-      ? ALL_SUPERADMIN_PERMISSIONS
-      : role === 'viewer'
-      ? DEFAULT_VIEWER_PERMISSIONS
-      : DEFAULT_HR_MANAGER_PERMISSIONS;
-  const permissions =
-    Array.isArray(adminRecord.permissions) && adminRecord.permissions.length > 0
-      ? adminRecord.permissions
-      : defaultPerms;
+  const roleDoc = params.lookupRole
+    ? await params.lookupRole(role, params.idToken)
+    : null;
+  const rolesMap = buildRolesMap(roleDoc ? [roleDoc] : []);
+  const resolved = resolveEffectivePermissionsForRole(role, rolesMap);
 
   return {
     uid: params.uid,
     email,
     role,
-    permissions,
+    permissions: resolved.permissions,
+    isReadOnly: resolved.isReadOnly,
     idToken: params.idToken,
     isAuthorized: true,
   };
@@ -492,6 +580,7 @@ export async function verifyAdminToken(authHeaderOrToken?: string): Promise<{
   email: string;
   role: AdminRoleValue;
   permissions: string[];
+  isReadOnly: boolean;
   idToken: string;
   isAuthorized: boolean;
 }> {
@@ -519,6 +608,7 @@ export async function verifyAdminToken(authHeaderOrToken?: string): Promise<{
       signInProvider,
       idToken: token,
       lookupAdmin: getAdminFromFirestore,
+      lookupRole: getRoleDefinitionFromFirestore,
     });
   } catch (err: any) {
     console.error('[ServerFirestore] Token verification failed:', err?.message || err);

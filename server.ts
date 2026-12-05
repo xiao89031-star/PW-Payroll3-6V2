@@ -62,6 +62,7 @@ import {
   HrContactSettings,
   TelegramSettings,
   AdminRoleValue,
+  RoleDefinition,
   AnnualLeavePolicy,
   EmployeeLeaveBalance,
   LeavePolicyChangeLog,
@@ -70,6 +71,12 @@ import {
   LeaveExpirationRun,
   LeaveType,
 } from './src/types';
+import {
+  isSystemRoleId,
+  normalizeRoleId,
+  sanitizeRolePermissions,
+  slugifyRoleName,
+} from './src/utils/rbac';
 import {
   aggregateEmployeeLeaveDaysForMonth,
   buildLeaveExpirationPreview,
@@ -86,6 +93,9 @@ import {
 import {
   verifyAdminToken,
   hasTaxSettingsPermission,
+  getAllRolesFromFirestore,
+  saveRoleDefinitionToFirestore,
+  deleteRoleDefinitionFromFirestore,
   getPayrollTaxSettingsFromFirestore,
   savePayrollTaxSettingsToFirestore,
   getPayrollRecordFromFirestore,
@@ -197,6 +207,7 @@ async function authenticateAdminRequest(req: Request): Promise<{
   email: string;
   role: AdminRoleValue | null;
   permissions: string[];
+  isReadOnly: boolean;
   idToken?: string;
   isAuthorized: boolean;
   reason?: string;
@@ -222,6 +233,7 @@ async function authenticateAdminRequest(req: Request): Promise<{
       email: '',
       role: null,
       permissions: [],
+      isReadOnly: false,
       isAuthorized: false,
       reason: 'Missing Firebase authentication token header.',
     };
@@ -236,6 +248,7 @@ async function authenticateAdminRequest(req: Request): Promise<{
         email: authResult.email,
         role: authResult.role,
         permissions: authResult.permissions,
+        isReadOnly: authResult.isReadOnly,
         idToken: authResult.idToken,
         isAuthorized: authResult.isAuthorized,
       };
@@ -250,6 +263,7 @@ async function authenticateAdminRequest(req: Request): Promise<{
     email: '',
     role: null,
     permissions: [],
+    isReadOnly: false,
     isAuthorized: false,
     reason: lastReason,
   };
@@ -2671,6 +2685,163 @@ app.post('/api/telegram/hr-contact', async (req: Request, res: Response) => {
   }
 });
 
+// ---------------------- CENTRALIZED RBAC ROLES ENDPOINTS ----------------------
+
+export interface RoleManagementAuthContext {
+  isAuthorized: boolean;
+  email: string;
+  role: AdminRoleValue | null;
+  permissions: string[];
+  isReadOnly?: boolean;
+  idToken?: string;
+}
+
+export async function processRolesGet(
+  authResult: RoleManagementAuthContext,
+  deps?: {
+    getRoles?: (idToken: string) => Promise<RoleDefinition[]>;
+  }
+): Promise<{ status: number; body: Record<string, any> }> {
+  if (!authResult.isAuthorized || !authResult.idToken) {
+    return { status: 401, body: { error: 'Unauthorized: Valid HR Admin authentication required.' } };
+  }
+  const loader = deps?.getRoles ?? getAllRolesFromFirestore;
+  const roles = await loader(authResult.idToken);
+  return { status: 200, body: { success: true, roles } };
+}
+
+export async function processRoleSave(
+  authResult: RoleManagementAuthContext,
+  rawBody: unknown,
+  deps?: {
+    saveRole?: (roleDef: RoleDefinition, idToken: string) => Promise<RoleDefinition>;
+    saveAuditLog?: (action: string, details: string, email: string, idToken?: string) => Promise<boolean>;
+  }
+): Promise<{ status: number; body: Record<string, any> }> {
+  if (!authResult.isAuthorized || !authResult.idToken) {
+    return { status: 401, body: { error: 'Unauthorized: Valid HR Admin authentication required.' } };
+  }
+  if (authResult.role !== 'superadmin') {
+    return { status: 403, body: { error: 'Forbidden: Only Super Admins can manage Role permissions.' } };
+  }
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return { status: 400, body: { error: 'Invalid role configuration payload.' } };
+  }
+  const candidate = rawBody as Partial<RoleDefinition>;
+  const name = typeof candidate.name === 'string' ? candidate.name.trim() : '';
+  if (!name || name.length > 80) {
+    return { status: 400, body: { error: 'Role name is required (max 80 characters).' } };
+  }
+  const rawRoleId = typeof candidate.roleId === 'string' && candidate.roleId.trim()
+    ? candidate.roleId.trim().toLowerCase()
+    : slugifyRoleName(name);
+  if (!rawRoleId || !/^[a-z0-9_-]{1,64}$/.test(rawRoleId)) {
+    return { status: 400, body: { error: 'Role ID must use lowercase letters, numbers, underscores, or hyphens.' } };
+  }
+  const roleId = normalizeRoleId(rawRoleId);
+  if (roleId === 'superadmin') {
+    return {
+      status: 400,
+      body: { error: 'Super Admin always retains full access to all modules and cannot be restricted.' },
+    };
+  }
+
+  const isReadOnly = roleId === 'viewer' ? true : Boolean(candidate.isReadOnly);
+  const rolePayload: RoleDefinition = {
+    roleId,
+    name,
+    description: typeof candidate.description === 'string' ? candidate.description.trim().slice(0, 300) : '',
+    permissions: sanitizeRolePermissions(roleId, candidate.permissions, isReadOnly),
+    isSystem: isSystemRoleId(roleId),
+    isReadOnly,
+    createdAt: candidate.createdAt,
+    updatedBy: authResult.email,
+  };
+
+  const saver = deps?.saveRole ?? saveRoleDefinitionToFirestore;
+  const saved = await saver(rolePayload, authResult.idToken);
+
+  const auditSaver = deps?.saveAuditLog ?? saveAuditLogToFirestore;
+  await auditSaver(
+    'role_permissions_updated',
+    `Updated RBAC Role "${saved.name}" (${saved.roleId}) permissions: [${saved.permissions.join(', ')}]`,
+    authResult.email,
+    authResult.idToken
+  ).catch(() => false);
+
+  return { status: 200, body: { success: true, role: saved } };
+}
+
+export async function processRoleDelete(
+  authResult: RoleManagementAuthContext,
+  rawRoleId: string,
+  deps?: {
+    deleteRole?: (roleId: string, idToken: string) => Promise<void>;
+    saveAuditLog?: (action: string, details: string, email: string, idToken?: string) => Promise<boolean>;
+  }
+): Promise<{ status: number; body: Record<string, any> }> {
+  if (!authResult.isAuthorized || !authResult.idToken) {
+    return { status: 401, body: { error: 'Unauthorized: Valid HR Admin authentication required.' } };
+  }
+  if (authResult.role !== 'superadmin') {
+    return { status: 403, body: { error: 'Forbidden: Only Super Admins can delete roles.' } };
+  }
+  const roleId = normalizeRoleId(rawRoleId);
+  if (!rawRoleId || !/^[a-z0-9_-]{1,64}$/.test(rawRoleId.trim().toLowerCase())) {
+    return { status: 400, body: { error: 'Invalid Role ID.' } };
+  }
+  if (isSystemRoleId(roleId)) {
+    return { status: 400, body: { error: `Built-in system role '${roleId}' cannot be deleted.` } };
+  }
+
+  const deleter = deps?.deleteRole ?? deleteRoleDefinitionFromFirestore;
+  await deleter(roleId, authResult.idToken);
+
+  const auditSaver = deps?.saveAuditLog ?? saveAuditLogToFirestore;
+  await auditSaver(
+    'role_deleted',
+    `Deleted custom RBAC role "${roleId}"`,
+    authResult.email,
+    authResult.idToken
+  ).catch(() => false);
+
+  return { status: 200, body: { success: true, roleId } };
+}
+
+app.get('/api/roles', async (req: Request, res: Response) => {
+  try {
+    const authResult = await authenticateAdminRequest(req);
+    const result = await processRolesGet(authResult);
+    res.status(result.status).json(result.body);
+  } catch (err: any) {
+    res.status(500).json({ error: sanitizeTelegramLog(err) || 'Failed to load RBAC roles' });
+  }
+});
+
+app.post('/api/roles', async (req: Request, res: Response) => {
+  try {
+    const authResult = await authenticateAdminRequest(req);
+    const result = await processRoleSave(authResult, req.body);
+    res.status(result.status).json(result.body);
+  } catch (err: any) {
+    const message = sanitizeTelegramLog(err) || 'Failed to save RBAC role';
+    const isForbidden = /403|PERMISSION_DENIED|Forbidden/i.test(message);
+    res.status(isForbidden ? 403 : 500).json({ error: message });
+  }
+});
+
+app.delete('/api/roles/:roleId', async (req: Request, res: Response) => {
+  try {
+    const authResult = await authenticateAdminRequest(req);
+    const result = await processRoleDelete(authResult, String(req.params.roleId || ''));
+    res.status(result.status).json(result.body);
+  } catch (err: any) {
+    const message = sanitizeTelegramLog(err) || 'Failed to delete RBAC role';
+    const isForbidden = /403|PERMISSION_DENIED|Forbidden/i.test(message);
+    res.status(isForbidden ? 403 : 500).json({ error: message });
+  }
+});
+
 // ---------------------- TAX & FX SETTINGS ENDPOINTS (RBAC ENFORCED) ----------------------
 
 export interface TaxSettingsAuthContext {
@@ -2678,6 +2849,7 @@ export interface TaxSettingsAuthContext {
   email: string;
   role: AdminRoleValue | null;
   permissions: string[];
+  isReadOnly?: boolean;
   idToken?: string;
 }
 
@@ -2965,8 +3137,9 @@ app.post('/api/payroll/sync', async (req: Request, res: Response) => {
     const { monthId, records, employees, cacheOnly, warmAllMonths } = req.body;
     const isReadOnlyFirestoreWarmup = cacheOnly === true && warmAllMonths === true;
 
-    if (authResult.role === 'viewer' && !isReadOnlyFirestoreWarmup) {
-      res.status(403).json({ error: 'Forbidden: Read-only Viewer role cannot modify payroll data.' });
+    const isReadOnlyRole = authResult.role === 'viewer' || Boolean(authResult.isReadOnly);
+    if (isReadOnlyRole && !isReadOnlyFirestoreWarmup) {
+      res.status(403).json({ error: 'Forbidden: Read-only role cannot modify payroll data.' });
       return;
     }
 
@@ -2975,7 +3148,7 @@ app.post('/api/payroll/sync', async (req: Request, res: Response) => {
     let savedEmployees = 0;
     let hydratedFromFirestore = 0;
 
-    if (authResult.role !== 'viewer' && Array.isArray(records) && records.length > 0) {
+    if (!isReadOnlyRole && Array.isArray(records) && records.length > 0) {
       const reconciledRecords: PayrollRecord[] = records.map((r: PayrollRecord) => {
         const cleanAllowances = sanitizeCustomSalaryItems(r.customAllowances, {
           existingItems: r.customAllowances,
@@ -3011,7 +3184,7 @@ app.post('/api/payroll/sync', async (req: Request, res: Response) => {
       }
     }
 
-    if (authResult.role !== 'viewer' && Array.isArray(employees) && employees.length > 0) {
+    if (!isReadOnlyRole && Array.isArray(employees) && employees.length > 0) {
       writeServerEmployeesCache(employees);
       for (const e of employees) {
         if (idToken && !cacheOnly) {
@@ -3068,6 +3241,7 @@ export async function processPayrollRecordSave(
     adminEmail: string;
     role: AdminRoleValue | null;
     permissions: string[];
+    isReadOnly?: boolean;
     body: {
       payrollMonth?: string;
       employeeId?: string;
@@ -3095,7 +3269,7 @@ export async function processPayrollRecordSave(
   auditDetails?: string;
 }> {
   const { recordId, adminEmail, role, permissions, body } = params;
-  if (role === 'viewer' || (role !== 'superadmin' && !permissions.includes('payroll'))) {
+  if (role === 'viewer' || params.isReadOnly || (role !== 'superadmin' && !permissions.includes('payroll'))) {
     return {
       status: 403,
       ok: false,
@@ -3332,6 +3506,7 @@ export async function processPayrollRecordUnlock(
     adminEmail: string;
     role: AdminRoleValue | null;
     permissions: string[];
+    isReadOnly?: boolean;
     baseRecord?: Partial<PayrollRecord>;
   },
   deps?: AuthoritativeSaveDeps
@@ -3343,7 +3518,7 @@ export async function processPayrollRecordUnlock(
   auditDetails?: string;
 }> {
   const { recordId, reason, adminEmail, role, permissions, baseRecord } = params;
-  if (role === 'viewer' || (role !== 'superadmin' && !permissions.includes('payroll'))) {
+  if (role === 'viewer' || params.isReadOnly || (role !== 'superadmin' && !permissions.includes('payroll'))) {
     return {
       status: 403,
       ok: false,
@@ -3447,6 +3622,7 @@ app.post('/api/payroll/record/save', async (req: Request, res: Response) => {
         adminEmail: authResult.email,
         role: authResult.role,
         permissions: authResult.permissions,
+        isReadOnly: authResult.isReadOnly,
         body: req.body || {},
       },
       {
@@ -3514,6 +3690,7 @@ export async function processPayrollRecordCreate(
     adminEmail: string;
     role: AdminRoleValue | null;
     permissions?: string[];
+    isReadOnly?: boolean;
     records: PayrollRecord[];
     nowIso?: string;
   },
@@ -3528,7 +3705,7 @@ export async function processPayrollRecordCreate(
   const { monthId, adminEmail, role, permissions = [], records } = params;
   const cleanMonth = String(monthId || '').trim();
   const canEdit =
-    role === 'superadmin' || (role !== 'viewer' && permissions.includes('payroll'));
+    role === 'superadmin' || (role !== 'viewer' && !params.isReadOnly && permissions.includes('payroll'));
   if (!canEdit) {
     return {
       ok: false,
@@ -3706,6 +3883,7 @@ app.post('/api/payroll/record/create', async (req: Request, res: Response) => {
         adminEmail: authResult.email,
         role: authResult.role,
         permissions: authResult.permissions,
+        isReadOnly: authResult.isReadOnly,
         records,
       },
       {
@@ -3766,6 +3944,7 @@ app.post('/api/payroll/record/unlock', async (req: Request, res: Response) => {
         adminEmail: authResult.email,
         role: authResult.role,
         permissions: authResult.permissions,
+        isReadOnly: authResult.isReadOnly,
         baseRecord: req.body?.baseRecord,
       },
       {
@@ -3936,7 +4115,11 @@ app.post('/api/telegram/send-salary', async (req: Request, res: Response) => {
     });
     return;
   }
-  if (authResult.role === 'viewer' || (authResult.role !== 'superadmin' && !authResult.permissions.includes('telegram_send'))) {
+  if (
+    authResult.role === 'viewer' ||
+    authResult.isReadOnly ||
+    (authResult.role !== 'superadmin' && !authResult.permissions.includes('telegram_send'))
+  ) {
     res.status(403).json({
       error: 'Forbidden: Your HR administrator account does not have permission to send Telegram salary messages.',
     });

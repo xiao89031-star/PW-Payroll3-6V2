@@ -270,6 +270,7 @@ test('hasTaxSettingsPermission & /api/tax-settings handlers enforce RBAC strictl
   assert.equal(superGet.status, 200);
 
   // evaluateVerifiedAdminIdentity: Super Admin-created password admin succeeds without email_verified
+  // and resolves permissions strictly from centralized /roles/{roleId}, ignoring legacy admin.permissions
   const provisionedResult = await evaluateVerifiedAdminIdentity({
     uid: 'uid_new_admin',
     email: 'new.admin@company.com',
@@ -283,12 +284,70 @@ test('hasTaxSettingsPermission & /api/tax-settings handlers enforce RBAC strictl
       status: 'active',
       skipEmailVerification: true,
       createdBySuperAdmin: true,
+      // Legacy field must be ignored when centralized role grants/revokes permissions
+      permissions: ['employees'],
+    }),
+    lookupRole: async () => ({
+      roleId: 'hr_manager',
+      name: 'HR Manager',
       permissions: ['employees', 'payroll', 'tax_settings'],
+      isSystem: true,
+      isReadOnly: false,
     }),
   });
   assert.equal(provisionedResult.isAuthorized, true);
   assert.equal(provisionedResult.role, 'hr_manager');
   assert.ok(provisionedResult.permissions.includes('tax_settings'));
+
+  // Legacy adminRecord.permissions=['tax_settings'] is IGNORED if Role Definition revokes tax_settings
+  const downgradedByRole = await evaluateVerifiedAdminIdentity({
+    uid: 'uid_staff',
+    email: 'staff@company.com',
+    emailVerified: true,
+    signInProvider: 'password',
+    idToken: 'tok_staff',
+    lookupAdmin: async () => ({
+      id: 'staff@company.com',
+      email: 'staff@company.com',
+      role: 'hr_staff',
+      status: 'active',
+      permissions: ['employees', 'payroll', 'tax_settings'],
+    }),
+    lookupRole: async () => ({
+      roleId: 'hr_staff',
+      name: 'HR Staff',
+      permissions: ['employees', 'payroll', 'leave_view'],
+      isSystem: true,
+      isReadOnly: false,
+    }),
+  });
+  assert.equal(downgradedByRole.isAuthorized, true);
+  assert.equal(downgradedByRole.role, 'hr_staff');
+  assert.equal(downgradedByRole.permissions.includes('tax_settings'), false);
+
+  // Custom read-only role marks isReadOnly=true and blocks Tax & FX Settings
+  const customReadOnly = await evaluateVerifiedAdminIdentity({
+    uid: 'uid_ro',
+    email: 'auditor@company.com',
+    emailVerified: true,
+    signInProvider: 'password',
+    idToken: 'tok_ro',
+    lookupAdmin: async () => ({
+      id: 'auditor@company.com',
+      email: 'auditor@company.com',
+      role: 'external_auditor',
+      status: 'active',
+    }),
+    lookupRole: async () => ({
+      roleId: 'external_auditor',
+      name: 'External Auditor',
+      permissions: ['employees', 'payroll', 'tax_settings'],
+      isSystem: false,
+      isReadOnly: true,
+    }),
+  });
+  assert.equal(customReadOnly.isReadOnly, true);
+  assert.equal(hasTaxSettingsPermission(customReadOnly), false);
 
   // Non-provisioned unverified password user is rejected
   await assert.rejects(
@@ -346,4 +405,85 @@ test('hasTaxSettingsPermission & /api/tax-settings handlers enforce RBAC strictl
     /disabled/i
   );
 });
+
+test('Role management API handlers enforce Super Admin exclusivity and system role protection', async () => {
+  const { processRolesGet, processRoleSave, processRoleDelete } = await import('../../server');
+
+  // Unauthenticated -> 401
+  const unauthGet = await processRolesGet({ isAuthorized: false, email: '', role: null, permissions: [] });
+  assert.equal(unauthGet.status, 401);
+
+  // Non-Super Admin cannot create/edit/delete roles -> 403
+  const hrAuth = {
+    isAuthorized: true,
+    email: 'hr@company.com',
+    role: 'hr_manager' as const,
+    permissions: ['employees', 'payroll'],
+    idToken: 'tok_hr',
+  };
+  const forbiddenSave = await processRoleSave(hrAuth, {
+    roleId: 'hr_manager',
+    name: 'HR Manager',
+    permissions: ['employees', 'tax_settings'],
+  });
+  assert.equal(forbiddenSave.status, 403);
+
+  const forbiddenDelete = await processRoleDelete(hrAuth, 'custom_role');
+  assert.equal(forbiddenDelete.status, 403);
+
+  // Super Admin cannot restrict superadmin or delete built-in roles -> 400
+  const superAuth = {
+    isAuthorized: true,
+    email: 'tttaaa220011@gmail.com',
+    role: 'superadmin' as const,
+    permissions: ['employees', 'payroll', 'tax_settings'],
+    idToken: 'tok_super',
+  };
+  const superRestrict = await processRoleSave(superAuth, {
+    roleId: 'superadmin',
+    name: 'Super Admin',
+    permissions: [],
+  });
+  assert.equal(superRestrict.status, 400);
+
+  const deleteBuiltin = await processRoleDelete(superAuth, 'hr_staff');
+  assert.equal(deleteBuiltin.status, 400);
+
+  // Super Admin successfully updates hr_manager Role permissions (including tax_settings) and logs audit event
+  let savedRoleDoc: any = null;
+  let auditRecorded = false;
+  const okSave = await processRoleSave(
+    superAuth,
+    {
+      roleId: 'hr_manager',
+      name: 'HR Manager',
+      permissions: ['employees', 'payroll', 'tax_settings'],
+    },
+    {
+      saveRole: async (r) => {
+        savedRoleDoc = r;
+        return r;
+      },
+      saveAuditLog: async () => {
+        auditRecorded = true;
+        return true;
+      },
+    }
+  );
+  assert.equal(okSave.status, 200);
+  assert.ok(savedRoleDoc.permissions.includes('tax_settings'));
+  assert.equal(auditRecorded, true);
+
+  // Super Admin can delete custom roles cleanly
+  let deletedId = '';
+  const okDelete = await processRoleDelete(superAuth, 'finance_reviewer', {
+    deleteRole: async (rid) => {
+      deletedId = rid;
+    },
+    saveAuditLog: async () => true,
+  });
+  assert.equal(okDelete.status, 200);
+  assert.equal(deletedId, 'finance_reviewer');
+});
+
 
