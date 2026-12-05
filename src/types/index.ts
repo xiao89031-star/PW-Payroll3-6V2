@@ -18,6 +18,9 @@ export interface Admin {
   role: AdminRoleValue;
   status?: AdminStatus;
   permissions?: string[];
+  skipEmailVerification?: boolean;
+  createdBySuperAdmin?: boolean;
+  authProvisionedBy?: string;
   createdAt?: string;
   updatedAt?: string;
   updatedBy?: string;

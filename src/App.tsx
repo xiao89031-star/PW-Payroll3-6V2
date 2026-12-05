@@ -54,6 +54,7 @@ import {
 
 function CMSMain() {
   const { user, loading, isAuthorized, isSuperAdmin, isViewer, isAdminChecking, hasPermission } = useAuth();
+  const canAccessTaxSettings = isSuperAdmin || (!isViewer && hasPermission('tax_settings'));
 
   const [language, setLanguage] = useState<Language>('en');
   const [activeTab, setActiveTab] = useState<'dashboard' | 'employees' | 'payroll' | 'tax_settings' | 'audit'>('dashboard');
@@ -102,6 +103,12 @@ function CMSMain() {
       window.history.replaceState({}, '', targetRoot + window.location.search);
     }
   }, [user, isAuthorized]);
+
+  useEffect(() => {
+    if (activeTab === 'tax_settings' && !canAccessTaxSettings) {
+      setActiveTab('dashboard');
+    }
+  }, [activeTab, canAccessTaxSettings]);
 
   const mergeAndPersistServerConfirmations = useCallback(
     async (monthId: string, recList: PayrollRecord[]): Promise<boolean> => {
@@ -853,7 +860,7 @@ function CMSMain() {
               </button>
             )}
 
-            {(hasPermission('payroll') || isSuperAdmin) && (
+            {canAccessTaxSettings && (
               <button
                 onClick={() => setActiveTab('tax_settings')}
                 data-testid="tab-tax-settings"
@@ -944,11 +951,11 @@ function CMSMain() {
         )}
 
         {/* Tab 3B: Payroll Tax & Exchange Rate Settings */}
-        {activeTab === 'tax_settings' && (hasPermission('payroll') || isSuperAdmin) && (
+        {activeTab === 'tax_settings' && canAccessTaxSettings && (
           <PayrollTaxSettingsView
             settings={payrollTaxSettings}
             language={language}
-            canEdit={!isViewer && isSuperAdmin}
+            canEdit={canAccessTaxSettings}
             adminEmail={user?.email || 'hr_admin'}
             onSave={async (nextSettings) => {
               const saved = await savePayrollTaxSettings(

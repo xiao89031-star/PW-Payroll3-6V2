@@ -92,14 +92,14 @@ test('Shared HR Contact & Keyboard Builders: same config drives /start and salar
     { text: 'Call Me', url: 'https://t.me/him_sreyneang' },
   ]);
 
-  // Legacy Khmer HR displayName automatically falls back to English "Contact HR"
-  const legacyKhmerContact: HrContactSettings = {
+  // Configured displayName applies verbatim (no silent hardcoded override)
+  const customKhmerContact: HrContactSettings = {
     displayName: 'ទាក់ទង HR',
     telegramUsername: '@him_sreyneang',
     isEnabled: true,
   };
-  assert.deepStrictEqual(buildSharedContactButton(legacyKhmerContact), {
-    text: 'Contact HR',
+  assert.deepStrictEqual(buildSharedContactButton(customKhmerContact), {
+    text: 'ទាក់ទង HR',
     url: 'https://t.me/him_sreyneang',
   });
 
@@ -111,11 +111,11 @@ test('Shared HR Contact & Keyboard Builders: same config drives /start and salar
   ]);
   assert.deepStrictEqual(
     salaryKb.inline_keyboard[1][0],
-    { text: 'Contact HR', url: 'https://t.me/him_sreyneang' },
-    'Salary contact button must use shared HR Contact Telegram URL'
+    { text: 'Call Me', url: 'https://t.me/him_sreyneang' },
+    'Salary contact button must use shared HR Contact label & Telegram URL'
   );
 
-  // Updating username updates both welcome & salary contact URLs identically
+  // Updating displayName & username updates welcome, salary summary, and salary details identically
   const updatedContact: HrContactSettings = {
     displayName: 'HR Support',
     telegramUsername: 'new_hr_admin',
@@ -127,7 +127,11 @@ test('Shared HR Contact & Keyboard Builders: same config drives /start and salar
   );
   assert.deepStrictEqual(
     buildSalaryInlineKeyboard('2026-11_EMP001', updatedContact).inline_keyboard[1][0],
-    { text: 'Contact HR', url: 'https://t.me/new_hr_admin' }
+    { text: 'HR Support', url: 'https://t.me/new_hr_admin' }
+  );
+  assert.deepStrictEqual(
+    buildSalaryDetailInlineKeyboard('2026-11_EMP001', updatedContact).inline_keyboard[1][0],
+    { text: 'HR Support', url: 'https://t.me/new_hr_admin' }
   );
 
   // Disabled or invalid username hides contact button on both
@@ -564,7 +568,7 @@ test('Compact Salary Confirmation UX: prompt, Cancel, Final Confirm (summary & d
   assert.strictEqual(deletedMessages.length, 2, 'Must remove temporary prompt message 702');
   assert.deepStrictEqual(deletedMessages[1], { chatId: '542109876', messageId: 702 });
 
-  // Original message 500 updated in-place to [Details, ☑️ Confirmed Salary] + [Contact HR]
+  // Original message 500 updated in-place to [Details, ☑️ Confirmed Salary] + [Call Me]
   assert.strictEqual(editedMarkups.length, 1);
   assert.strictEqual(editedMarkups[0].messageId, 500);
   assert.deepStrictEqual(editedMarkups[0].replyMarkup.inline_keyboard, [
@@ -572,7 +576,7 @@ test('Compact Salary Confirmation UX: prompt, Cancel, Final Confirm (summary & d
       { text: 'Details', callback_data: 'detail:2026-11_EMP001' },
       { text: CONFIRMED_SALARY_BUTTON_TEXT, callback_data: 'confirmed_done:2026-11_EMP001' },
     ],
-    [{ text: 'Contact HR', url: 'https://t.me/him_sreyneang' }],
+    [{ text: 'Call Me', url: 'https://t.me/him_sreyneang' }],
   ]);
 
   // Duplicate callback received English alert-only response
@@ -752,7 +756,7 @@ test('Confirming from SALARY DETAILS STATEMENT preserves detail-only keyboard la
   assert.strictEqual(editedMarkups.length, 1);
   assert.deepStrictEqual(editedMarkups[0].replyMarkup.inline_keyboard, [
     [{ text: CONFIRMED_SALARY_BUTTON_TEXT, callback_data: 'confirmed_done:2026-11_EMP002' }],
-    [{ text: 'Contact HR', url: 'https://t.me/him_sreyneang' }],
+    [{ text: 'Call Me', url: 'https://t.me/him_sreyneang' }],
   ]);
 });
 
@@ -1035,7 +1039,7 @@ test('Telegram Salary Notification & Detail Scenarios 1-9: complete, no OT, day+
       { text: 'Details', callback_data: 'detail:2026-11_EMP101' },
       { text: 'Confirm', callback_data: 'confirm:2026-11_EMP101' },
     ],
-    [{ text: 'Contact HR', url: 'https://t.me/primeway_hr' }],
+    [{ text: 'HR Support', url: 'https://t.me/primeway_hr' }],
   ]);
 
   const detail1 = formatTelegramSalaryDetails(rec1, 'November 2026', { employee: emp1 });
@@ -1708,7 +1712,7 @@ test('Telegram Notification Summary Deletion After Details (Exact Execution Orde
       { text: 'Details', callback_data: 'detail:2027-01_EMP900' },
       { text: 'Confirm', callback_data: 'confirm:2027-01_EMP900' },
     ],
-    [{ text: 'Contact HR', url: 'https://t.me/primeway_hr_team' }],
+    [{ text: 'HR Support', url: 'https://t.me/primeway_hr_team' }],
   ]);
 
   // Failure Scenario: Details sending fails -> original Notification Summary MUST remain intact and error returned for retry
@@ -1781,11 +1785,11 @@ test('Telegram Notification Summary Deletion After Details (Exact Execution Orde
   const detailKb = sentMessages[0].replyMarkup;
   assert.deepStrictEqual(detailKb.inline_keyboard, [
     [{ text: 'Confirm', callback_data: 'confirm:2027-01_EMP900' }],
-    [{ text: 'Contact HR', url: 'https://t.me/primeway_hr_team' }],
+    [{ text: 'HR Support', url: 'https://t.me/primeway_hr_team' }],
   ]);
   const contactBtn = detailKb.inline_keyboard[1][0];
   assert.strictEqual(contactBtn.url, 'https://t.me/primeway_hr_team');
-  assert.strictEqual(contactBtn.callback_data, undefined, 'Contact HR must be a passive Telegram URL button, never auto-triggered');
+  assert.strictEqual(contactBtn.callback_data, undefined, 'Contact button must be a passive Telegram URL button, never auto-triggered');
 
   // Simulate backend restart -> manual Confirm on Full Salary Details still executes cleanly once
   resetTelegramRuntimeMemoryForTests();
@@ -2569,8 +2573,8 @@ test('PW Payroll English-Only Telegram Interface: zero Khmer across Welcome, Not
   resetTelegramRuntimeMemoryForTests();
   const KHMER_REGEX = /[\u1780-\u17FF]/;
 
-  const hrContactWithLegacyKhmer: HrContactSettings = {
-    displayName: 'ទាក់ទង HR',
+  const hrContactEnglish: HrContactSettings = {
+    displayName: 'Chat HR',
     telegramUsername: '@primeway_hr_team',
     isEnabled: true,
   };
@@ -2606,48 +2610,48 @@ test('PW Payroll English-Only Telegram Interface: zero Khmer across Welcome, Not
     updatedDate: '2027-04-25T00:00:00.000Z',
   };
 
-  // 1. Welcome Message & Buttons (even with legacy Khmer HR contact label -> renders English "Contact HR")
+  // 1. Welcome Message & Buttons use CMS displayName verbatim
   const welcomePlain = buildWelcomeMessage('991122334');
   const welcomeHtml = buildWelcomeMessageHtml('991122334');
-  const welcomeKb = buildWelcomeInlineKeyboard('991122334', hrContactWithLegacyKhmer);
+  const welcomeKb = buildWelcomeInlineKeyboard('991122334', hrContactEnglish);
   assert.equal(KHMER_REGEX.test(welcomePlain), false);
   assert.equal(KHMER_REGEX.test(welcomeHtml), false);
   assert.strictEqual(welcomeKb.inline_keyboard[0][0].text, 'Copy ID');
-  assert.strictEqual(welcomeKb.inline_keyboard[1][0].text, 'Contact HR');
+  assert.strictEqual(welcomeKb.inline_keyboard[1][0].text, 'Chat HR');
 
   // 2. Notification Summary (pending & confirmed) & Buttons
   const summaryPending = formatTelegramSalaryNotification(record);
   const summaryConfirmed = formatTelegramSalaryNotification({ ...record, confirmationStatus: 'confirmed' });
-  const summaryKbPending = buildSalaryInlineKeyboard(record.payrollRecordId, hrContactWithLegacyKhmer, false);
-  const summaryKbConfirmed = buildSalaryInlineKeyboard(record.payrollRecordId, hrContactWithLegacyKhmer, true);
+  const summaryKbPending = buildSalaryInlineKeyboard(record.payrollRecordId, hrContactEnglish, false);
+  const summaryKbConfirmed = buildSalaryInlineKeyboard(record.payrollRecordId, hrContactEnglish, true);
   assert.equal(KHMER_REGEX.test(summaryPending), false);
   assert.equal(KHMER_REGEX.test(summaryConfirmed), false);
   assert.ok(summaryConfirmed.includes('Status: Confirmed Salary'));
   assert.deepStrictEqual(
     summaryKbPending.inline_keyboard.flat().map((b) => b.text),
-    ['Details', 'Confirm', 'Contact HR']
+    ['Details', 'Confirm', 'Chat HR']
   );
   assert.deepStrictEqual(
     summaryKbConfirmed.inline_keyboard.flat().map((b) => b.text),
-    ['Details', CONFIRMED_SALARY_BUTTON_TEXT, 'Contact HR']
+    ['Details', CONFIRMED_SALARY_BUTTON_TEXT, 'Chat HR']
   );
 
   // 3. Full Salary Details (pending & confirmed) & Buttons
   const detailsPending = formatTelegramSalaryDetails(record);
   const detailsConfirmed = formatTelegramSalaryDetails({ ...record, confirmationStatus: 'confirmed' });
-  const detailKbPending = buildSalaryDetailInlineKeyboard(record.payrollRecordId, hrContactWithLegacyKhmer, false);
-  const detailKbConfirmed = buildSalaryDetailInlineKeyboard(record.payrollRecordId, hrContactWithLegacyKhmer, true);
+  const detailKbPending = buildSalaryDetailInlineKeyboard(record.payrollRecordId, hrContactEnglish, false);
+  const detailKbConfirmed = buildSalaryDetailInlineKeyboard(record.payrollRecordId, hrContactEnglish, true);
   assert.equal(KHMER_REGEX.test(detailsPending), false);
   assert.equal(KHMER_REGEX.test(detailsConfirmed), false);
   assert.ok(detailsPending.includes('Prime Way – Full Salary Details'));
   assert.ok(detailsConfirmed.includes('Status: Confirmed Salary'));
   assert.deepStrictEqual(
     detailKbPending.inline_keyboard.flat().map((b) => b.text),
-    ['Confirm', 'Contact HR']
+    ['Confirm', 'Chat HR']
   );
   assert.deepStrictEqual(
     detailKbConfirmed.inline_keyboard.flat().map((b) => b.text),
-    [CONFIRMED_SALARY_BUTTON_TEXT, 'Contact HR']
+    [CONFIRMED_SALARY_BUTTON_TEXT, 'Chat HR']
   );
 
   // 4. Confirm Salary Prompt & Buttons
@@ -2666,7 +2670,7 @@ test('PW Payroll English-Only Telegram Interface: zero Khmer across Welcome, Not
   const sent: Array<{ text: string; replyMarkup?: any }> = [];
 
   const deps: TelegramUpdateDeps = {
-    getHrContact: async () => hrContactWithLegacyKhmer,
+    getHrContact: async () => hrContactEnglish,
     isUpdateProcessed: async (id) => claimed.has(String(id)),
     claimUpdateId: async (id) => {
       const k = String(id);

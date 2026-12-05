@@ -125,8 +125,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const emailLower = currentUser.email.toLowerCase().trim();
     const isBootstrap = isBootstrapAdminEmail(emailLower);
+    const isPasswordProvider =
+      currentUser.providerData?.some((provider) => provider?.providerId === 'password') ?? false;
 
-    if (!currentUser.emailVerified) {
+    if (!currentUser.emailVerified && !isPasswordProvider) {
       setIsAuthorized(false);
       setIsDisabled(false);
       setIsEmailUnverified(true);
@@ -140,7 +142,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setIsEmailUnverified(false);
     setIsAdminChecking(true);
 
-    if (isBootstrap) {
+    if (isBootstrap && currentUser.emailVerified) {
       ensureBootstrapAdminRecord(emailLower, currentUser.displayName || 'Super Admin').catch(
         () => {}
       );
@@ -150,6 +152,33 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       emailLower,
       currentUser.uid,
       (profile) => {
+        const allowDirectLogin =
+          Boolean(currentUser.emailVerified) ||
+          (isPasswordProvider && profile.admin?.skipEmailVerification === true);
+
+        if (profile.isAuthorized && !allowDirectLogin) {
+          setIsAuthorized(false);
+          setIsDisabled(false);
+          setIsEmailUnverified(true);
+          setAdminRole(null);
+          setAdminPermissions([]);
+          setIsAdminChecking(false);
+          setLoading(false);
+          return;
+        }
+
+        if (!profile.isAuthorized && !profile.isDisabled && !currentUser.emailVerified) {
+          setIsAuthorized(false);
+          setIsDisabled(false);
+          setIsEmailUnverified(true);
+          setAdminRole(null);
+          setAdminPermissions([]);
+          setIsAdminChecking(false);
+          setLoading(false);
+          return;
+        }
+
+        setIsEmailUnverified(false);
         setIsAuthorized(profile.isAuthorized);
         setIsDisabled(Boolean(profile.isDisabled));
         setAdminRole(profile.role);
@@ -166,11 +195,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setLoading(false);
       },
       () => {
-        if (isBootstrap) {
+        if (isBootstrap && currentUser.emailVerified) {
+          setIsEmailUnverified(false);
           setIsAuthorized(true);
           setIsDisabled(false);
           setAdminRole('superadmin');
           setAdminPermissions(getDefaultPermissionsForRole('superadmin'));
+        } else if (!currentUser.emailVerified) {
+          setIsAuthorized(false);
+          setIsDisabled(false);
+          setIsEmailUnverified(true);
+          setAdminRole(null);
+          setAdminPermissions([]);
         } else {
           setIsAuthorized(false);
           setIsDisabled(false);

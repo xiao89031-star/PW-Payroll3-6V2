@@ -53,11 +53,8 @@ export function buildSharedContactButton(
     return null;
   }
 
-  // Ensure employee-facing Telegram buttons never display Khmer text even if legacy HR settings stored a Khmer label
-  const label = /[\u1780-\u17FF]/.test(rawLabel) ? 'Contact HR' : rawLabel;
-
   return {
-    text: label,
+    text: rawLabel,
     url: `https://t.me/${cleanUsername}`,
   };
 }
@@ -146,7 +143,7 @@ export const CONFIRMED_SALARY_BUTTON_TEXT = '☑️ Confirmed Salary';
 /**
  * Builds the 2-row Telegram inline keyboard for salary notifications:
  * Row 1: [Details] [Confirm / ☑️ Confirmed Salary]
- * Row 2: [Contact HR] -> https://t.me/<username> (hidden if HR contact is disabled or missing)
+ * Row 2: [<Shared Contact Display Name>] -> https://t.me/<username> (hidden if HR contact is disabled or missing)
  */
 export function buildSalaryInlineKeyboard(
   recordId: string,
@@ -165,7 +162,7 @@ export function buildSalaryInlineKeyboard(
 
   const contactBtn = buildSharedContactButton(hrContact);
   if (contactBtn) {
-    rows.push([{ text: 'Contact HR', url: contactBtn.url }]);
+    rows.push([contactBtn]);
   }
 
   return { inline_keyboard: rows };
@@ -174,7 +171,7 @@ export function buildSalaryInlineKeyboard(
 /**
  * Builds the inline keyboard for Full Salary Details messages:
  * Row 1: [Confirm / ☑️ Confirmed Salary]
- * Row 2: [Contact HR] -> https://t.me/<username> (hidden if HR contact is disabled or missing)
+ * Row 2: [<Shared Contact Display Name>] -> https://t.me/<username> (hidden if HR contact is disabled or missing)
  */
 export function buildSalaryDetailInlineKeyboard(
   recordId: string,
@@ -192,7 +189,7 @@ export function buildSalaryDetailInlineKeyboard(
 
   const contactBtn = buildSharedContactButton(hrContact);
   if (contactBtn) {
-    rows.push([{ text: 'Contact HR', url: contactBtn.url }]);
+    rows.push([contactBtn]);
   }
 
   return { inline_keyboard: rows };

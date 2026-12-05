@@ -180,8 +180,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ language, onLanguageChange
             </h1>
             <p className="text-sm text-slate-400 mt-2 leading-relaxed">
               {language === 'zh'
-                ? '仅限授权 HR 管理员使用。请使用超级管理员分配的邮箱与密码登录。'
-                : 'Secure portal for authorized HR administrators. Sign in with your assigned email and password.'}
+                ? '仅限授权 HR 管理员使用。可直接使用超级管理员分配的邮箱与密码登录。'
+                : 'Secure portal for authorized HR administrators. Sign in directly with your assigned email and password.'}
             </p>
           </div>
 
@@ -422,8 +422,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ language, onLanguageChange
               <div className="text-center pt-1 space-y-1.5">
                 <p className="text-[11px] text-slate-500">
                   {language === 'zh'
-                    ? '登录邮箱与初始密码由超级管理员统一分配'
-                    : 'Login email & initial password are assigned by the Super Admin.'}
+                    ? '由超级管理员创建的账号可直接凭邮箱与密码登录，无需邮箱验证'
+                    : 'Admin accounts created by Super Admin sign in directly with email & password.'}
                 </p>
                 {mode === 'signin' && (
                   <button

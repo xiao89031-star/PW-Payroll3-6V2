@@ -279,7 +279,7 @@ export const PayrollTaxSettingsView: React.FC<PayrollTaxSettingsViewProps> = ({
         <div className="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-3 rounded-xl text-xs flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
           <span>
-            Read-only view: Only Super Administrators can modify global Payroll Tax, Exchange Rate, and Social Security defaults.
+            Read-only view: Only Super Administrators or admins granted Tax &amp; FX Settings permission can modify these defaults.
           </span>
         </div>
       )}

@@ -50,9 +50,14 @@ import {
   sanitizeCustomSalaryItems,
   sanitizeOvertimeRecords,
 } from './src/utils/payrollCalculator';
-import { sanitizePayrollTaxSnapshot } from './src/utils/payrollTaxEngine';
+import {
+  normalizePayrollTaxSettings,
+  sanitizePayrollTaxSnapshot,
+  validatePayrollTaxSettings,
+} from './src/utils/payrollTaxEngine';
 import {
   PayrollRecord,
+  PayrollTaxSettings,
   Employee,
   HrContactSettings,
   TelegramSettings,
@@ -80,6 +85,9 @@ import {
 } from './src/utils/leaveCalculator';
 import {
   verifyAdminToken,
+  hasTaxSettingsPermission,
+  getPayrollTaxSettingsFromFirestore,
+  savePayrollTaxSettingsToFirestore,
   getPayrollRecordFromFirestore,
   getPayrollRecordsByMonthFromFirestore,
   getAllPayrollRecordsFromFirestore,
@@ -516,10 +524,10 @@ function writeLocalSettingsFile(data: Partial<LocalTelegramSettings>): void {
   }
 }
 
-// Short-lived in-memory cache for Firestore telegramSettings/default (always cleared on save)
+// In-memory cache for Firestore telegramSettings/default (always reads fresh so HR Contact label updates apply immediately)
 let cachedFirestoreTelegramSettings: TelegramSettings | null = null;
 let cachedTelegramSettingsFetchedAt = 0;
-const SETTINGS_CACHE_TTL_MS = 5000;
+const SETTINGS_CACHE_TTL_MS = 0;
 
 function invalidateTelegramSettingsCache(): void {
   cachedFirestoreTelegramSettings = null;
@@ -530,6 +538,7 @@ async function getCachedFirestoreTelegramSettings(idToken?: string): Promise<Tel
   const now = Date.now();
   if (
     !idToken &&
+    SETTINGS_CACHE_TTL_MS > 0 &&
     cachedFirestoreTelegramSettings &&
     now - cachedTelegramSettingsFetchedAt < SETTINGS_CACHE_TTL_MS
   ) {
@@ -546,13 +555,13 @@ async function getCachedFirestoreTelegramSettings(idToken?: string): Promise<Tel
 
 /**
  * Resolves the single shared HR / Admin Contact configuration from Firestore first.
- * Never overwrites saved settings with hardcoded defaults.
+ * Never overwrites saved settings with hardcoded defaults or stale local fallback when Firestore doc exists.
  */
 export async function getHrContactSettings(idToken?: string): Promise<HrContactSettings | null> {
   try {
     const fsSettings = await getCachedFirestoreTelegramSettings(idToken);
-    if (fsSettings?.hrContact) {
-      return fsSettings.hrContact;
+    if (fsSettings !== null) {
+      return fsSettings.hrContact || null;
     }
   } catch (err) {
     console.warn('[Telegram] Could not read hrContact from Firestore:', sanitizeTelegramLog(err));
@@ -2658,7 +2667,118 @@ app.post('/api/telegram/hr-contact', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     console.error('[Telegram] Error saving HR contact settings:', sanitizeTelegramLog(err));
-    res.status(500).json({ error: sanitizeTelegramLog(err) || 'Failed to save HR contact settings to Firestore' });
+    res.status(500).json({ error: sanitizeTelegramLog(err) || 'Failed to save HR contact settings' });
+  }
+});
+
+// ---------------------- TAX & FX SETTINGS ENDPOINTS (RBAC ENFORCED) ----------------------
+
+export interface TaxSettingsAuthContext {
+  isAuthorized: boolean;
+  email: string;
+  role: AdminRoleValue | null;
+  permissions: string[];
+  idToken?: string;
+}
+
+export async function processTaxSettingsGet(
+  authResult: TaxSettingsAuthContext,
+  deps?: {
+    getTaxSettings?: (idToken?: string) => Promise<PayrollTaxSettings>;
+  }
+): Promise<{ status: number; body: Record<string, any> }> {
+  if (!authResult.isAuthorized || !authResult.idToken) {
+    return { status: 401, body: { error: 'Unauthorized: Valid HR Admin authentication required.' } };
+  }
+  if (!hasTaxSettingsPermission(authResult)) {
+    return {
+      status: 403,
+      body: { error: 'Forbidden: You do not have permission to access Tax & FX Settings.' },
+    };
+  }
+  const loader = deps?.getTaxSettings ?? getPayrollTaxSettingsFromFirestore;
+  const settings = await loader(authResult.idToken);
+  return { status: 200, body: { success: true, settings } };
+}
+
+export async function processTaxSettingsSave(
+  authResult: TaxSettingsAuthContext,
+  rawBody: unknown,
+  deps?: {
+    saveTaxSettings?: (settings: PayrollTaxSettings, idToken: string) => Promise<PayrollTaxSettings>;
+    saveAuditLog?: (action: string, details: string, email: string, idToken?: string) => Promise<boolean>;
+  }
+): Promise<{ status: number; body: Record<string, any> }> {
+  if (!authResult.isAuthorized || !authResult.idToken) {
+    return { status: 401, body: { error: 'Unauthorized: Valid HR Admin authentication required.' } };
+  }
+  if (!hasTaxSettingsPermission(authResult)) {
+    return {
+      status: 403,
+      body: { error: 'Forbidden: You do not have permission to modify Tax & FX Settings.' },
+    };
+  }
+
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return { status: 400, body: { error: 'Invalid payroll tax settings payload.' } };
+  }
+  const candidate = rawBody as Partial<PayrollTaxSettings>;
+  if (
+    candidate.exchangeRateKhr !== undefined &&
+    (typeof candidate.exchangeRateKhr !== 'number' ||
+      !Number.isFinite(candidate.exchangeRateKhr) ||
+      candidate.exchangeRateKhr <= 0)
+  ) {
+    return { status: 400, body: { error: 'Exchange rate (USD to KHR) must be greater than 0.' } };
+  }
+
+  const normalized = normalizePayrollTaxSettings(candidate);
+  const validation = validatePayrollTaxSettings(normalized);
+  if (!validation.valid) {
+    return { status: 400, body: { error: validation.errors[0] || 'Invalid payroll tax settings.' } };
+  }
+
+  const nowIso = new Date().toISOString();
+  const payload: PayrollTaxSettings = {
+    ...normalized,
+    id: 'payrollTaxSettings',
+    updatedDate: nowIso,
+    updatedBy: authResult.email,
+  };
+
+  const saver = deps?.saveTaxSettings ?? savePayrollTaxSettingsToFirestore;
+  const saved = await saver(payload, authResult.idToken);
+
+  const auditSaver = deps?.saveAuditLog ?? saveAuditLogToFirestore;
+  await auditSaver(
+    'payroll_tax_settings_updated',
+    `Updated Payroll Tax & Exchange Rate Settings (1 USD = ${saved.exchangeRateKhr.toLocaleString()} KHR, Tax ${saved.salaryTaxEnabled ? 'Enabled' : 'Disabled'}, Social Security ${saved.socialSecurity.enabled ? 'Enabled' : 'Disabled'})`,
+    authResult.email,
+    authResult.idToken
+  ).catch(() => false);
+
+  return { status: 200, body: { success: true, settings: saved } };
+}
+
+app.get('/api/tax-settings', async (req: Request, res: Response) => {
+  try {
+    const authResult = await authenticateAdminRequest(req);
+    const result = await processTaxSettingsGet(authResult);
+    res.status(result.status).json(result.body);
+  } catch (err: any) {
+    res.status(500).json({ error: sanitizeTelegramLog(err) || 'Failed to retrieve Tax & FX Settings' });
+  }
+});
+
+app.post('/api/tax-settings', async (req: Request, res: Response) => {
+  try {
+    const authResult = await authenticateAdminRequest(req);
+    const result = await processTaxSettingsSave(authResult, req.body);
+    res.status(result.status).json(result.body);
+  } catch (err: any) {
+    const message = sanitizeTelegramLog(err) || 'Failed to save Tax & FX Settings';
+    const isForbidden = /403|PERMISSION_DENIED|Forbidden/i.test(message);
+    res.status(isForbidden ? 403 : 500).json({ error: message });
   }
 });
 
@@ -3994,6 +4114,7 @@ app.post('/api/telegram/send-salary', async (req: Request, res: Response) => {
     let failedCount = 0;
     let skippedCount = 0;
     let alreadySentCount = 0;
+    const hrContact = await getHrContactSettings(idToken);
 
     for (const rec of targetRecords) {
       const deliveryKey = `${rec.payrollMonth}_${rec.employeeId}_salary_notification`;
@@ -4056,7 +4177,6 @@ app.post('/api/telegram/send-salary', async (req: Request, res: Response) => {
       const netSalaryFormatted = (rec.netSalary || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
       const messageText = formatTelegramSalaryNotification(rec, { employee: emp });
 
-      const hrContact = await getHrContactSettings(idToken);
       const inlineKeyboard = buildSalaryInlineKeyboard(rec.payrollRecordId, hrContact, rec.confirmationStatus === 'confirmed');
 
       // DRY-RUN MODE: Safe preview without real dispatch or state mutation

@@ -1,1 +1,19 @@
-[]
+[
+  {
+    "id": "emp_2323",
+    "updatedBy": "tttaaa220011@gmail.com",
+    "abaAccountName": "",
+    "employmentStartDate": "2026-12-03",
+    "department": "Staff",
+    "status": "active",
+    "createdDate": "2026-12-03T05:00:13.118Z",
+    "employeeName": "RA",
+    "updatedDate": "2026-12-03T05:39:34.012Z",
+    "position": "Staff",
+    "idNumber": "2223",
+    "employeeId": "2323",
+    "abaAccount": "",
+    "telegramUsername": "",
+    "telegramChatId": "633957537"
+  }
+]

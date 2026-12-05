@@ -15,6 +15,14 @@ service cloud.firestore {
         && request.auth.token.email is string;
     }
 
+    function isPasswordProvider() {
+      return isSignedIn()
+        && 'firebase' in request.auth.token
+        && request.auth.token.firebase.sign_in_provider == 'password'
+        && 'email' in request.auth.token
+        && request.auth.token.email is string;
+    }
+
     function userEmail() {
       return request.auth.token.email.lower();
     }
@@ -28,10 +36,19 @@ service cloud.firestore {
       );
     }
 
+    function isVerifiedOrProvisionedAdmin() {
+      return isEmailVerified() || (
+        isPasswordProvider() &&
+        exists(/databases/$(database)/documents/admins/$(userEmail())) &&
+        get(/databases/$(database)/documents/admins/$(userEmail())).data.get('status', 'active') == 'active' &&
+        get(/databases/$(database)/documents/admins/$(userEmail())).data.get('skipEmailVerification', false) == true
+      );
+    }
+
     // Super Admin check: bootstrap superadmin OR active /admins/{email} with role == 'superadmin'
     function isSuperAdmin() {
       return isBootstrapSuperAdmin() || (
-        isEmailVerified() && (
+        isVerifiedOrProvisionedAdmin() && (
           exists(/databases/$(database)/documents/admins/$(userEmail())) &&
           get(/databases/$(database)/documents/admins/$(userEmail())).data.get('role', '') == 'superadmin' &&
           get(/databases/$(database)/documents/admins/$(userEmail())).data.get('status', 'active') == 'active'
@@ -42,7 +59,7 @@ service cloud.firestore {
     // Any authorized active user in /admins (Super Admin, HR Manager, or Viewer)
     function isAllowedAdmin() {
       return isSuperAdmin() || (
-        isEmailVerified() && (
+        isVerifiedOrProvisionedAdmin() && (
           (
             exists(/databases/$(database)/documents/admins/$(userEmail())) &&
             get(/databases/$(database)/documents/admins/$(userEmail())).data.get('status', 'active') == 'active'
@@ -58,7 +75,7 @@ service cloud.firestore {
     // Active non-viewer HR Admin (blocks Viewer role from modifying records)
     function isActiveNonViewerAdmin() {
       return isSuperAdmin() || (
-        isEmailVerified() && (
+        isVerifiedOrProvisionedAdmin() && (
           (
             exists(/databases/$(database)/documents/admins/$(userEmail())) &&
             get(/databases/$(database)/documents/admins/$(userEmail())).data.get('status', 'active') == 'active' &&
@@ -99,6 +116,9 @@ service cloud.firestore {
         && (!('name' in data) || (data.name is string && data.name.size() <= 100))
         && (!('status' in data) || data.status in ['active', 'disabled'])
         && (!('permissions' in data) || (data.permissions is list && data.permissions.size() <= 30))
+        && (!('skipEmailVerification' in data) || data.skipEmailVerification is bool)
+        && (!('createdBySuperAdmin' in data) || data.createdBySuperAdmin is bool)
+        && (!('authProvisionedBy' in data) || (data.authProvisionedBy is string && data.authProvisionedBy.size() <= 128))
         && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
     }
 
@@ -209,10 +229,16 @@ service cloud.firestore {
 
     // 1. Admins Collection (only Super Admin can list/create/update/delete; admins can read their own profile)
     match /admins/{adminId} {
-      allow get: if isEmailVerified() && (
-        isSuperAdmin() ||
-        adminId == userEmail() ||
-        adminId == request.auth.uid
+      allow get: if isSuperAdmin() || (
+        isEmailVerified() && (
+          adminId == userEmail() ||
+          adminId == request.auth.uid
+        )
+      ) || (
+        isPasswordProvider() &&
+        adminId == userEmail() &&
+        resource != null &&
+        resource.data.get('skipEmailVerification', false) == true
       );
       allow list: if isSuperAdmin();
       allow create, update: if isSuperAdmin()
@@ -244,11 +270,15 @@ service cloud.firestore {
     }
 
     // 5. Telegram Settings Collection
-    // Writes restricted strictly to Super Admin; server reads 'default' during webhook/polling
+    // 'default' writes restricted strictly to Super Admin; 'payrollTaxSettings' requires Super Admin OR explicit tax_settings permission
     match /telegramSettings/{settingId} {
       allow get: if isAllowedAdmin() || settingId == 'default';
       allow list: if isSuperAdmin();
-      allow create, update, delete: if isSuperAdmin() && isValidId(settingId);
+      allow create, update: if isValidId(settingId) && (
+        isSuperAdmin() ||
+        (settingId == 'payrollTaxSettings' && hasAdminPermission('tax_settings'))
+      );
+      allow delete: if isSuperAdmin() && isValidId(settingId);
     }
 
     // 6. Message Logs Collection

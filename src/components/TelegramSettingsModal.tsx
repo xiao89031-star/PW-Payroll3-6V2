@@ -391,7 +391,7 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
                     </div>
                     <div>
                       <h4 className="font-bold text-slate-800 text-xs">HR Contact Settings (Shared)</h4>
-                      <p className="text-[11px] text-slate-500">Powers both the /start welcome contact button and salary notification contact button</p>
+                      <p className="text-[11px] text-slate-500">Powers all Telegram contact buttons (/start welcome, notification summary, and full salary details)</p>
                     </div>
                   </div>
                   <label className="flex items-center gap-1.5 cursor-pointer bg-white px-2.5 py-1 rounded-lg border border-slate-200">
@@ -427,7 +427,7 @@ export const TelegramSettingsModal: React.FC<TelegramSettingsModalProps> = ({
                         type="text"
                         value={hrDisplayName}
                         onChange={(e) => setHrDisplayName(e.target.value)}
-                        placeholder={isInitialLoading ? 'Loading...' : 'e.g. Call Me'}
+                        placeholder={isInitialLoading ? 'Loading...' : 'e.g. Chat HR'}
                         disabled={isInitialLoading}
                         className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-60"
                         required={isHrContactEnabled}

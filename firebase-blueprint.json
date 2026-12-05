@@ -29,6 +29,19 @@
           "type": "array",
           "description": "Assigned role permission scopes"
         },
+        "skipEmailVerification": {
+          "type": "boolean",
+          "description": "True when Super Admin created the account with password so email verification link is not required"
+        },
+        "createdBySuperAdmin": {
+          "type": "boolean",
+          "description": "Whether the admin account was directly provisioned by a Super Admin"
+        },
+        "authProvisionedBy": {
+          "type": "string",
+          "description": "Email of the Super Admin who provisioned the admin credentials",
+          "maxLength": 128
+        },
         "createdAt": {
           "type": "string",
           "description": "Creation timestamp"

@@ -2,7 +2,6 @@ import { initializeApp, deleteApp } from 'firebase/app';
 import {
   getAuth,
   createUserWithEmailAndPassword,
-  sendEmailVerification,
   sendPasswordResetEmail,
   updateProfile,
   signOut as fbSignOut,
@@ -128,14 +127,7 @@ export async function provisionAdminEmailPassword(
     if (displayName && displayName.trim()) {
       await updateProfile(cred.user, { displayName: displayName.trim() }).catch(() => {});
     }
-    let verificationSent = false;
-    try {
-      await sendEmailVerification(cred.user);
-      verificationSent = true;
-    } catch (verifyErr) {
-      console.warn('Could not send verification email during admin provisioning:', verifyErr);
-    }
-    return { status: 'created', verificationSent };
+    return { status: 'created', verificationSent: false };
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code || '';
     if (code === 'auth/email-already-in-use') {

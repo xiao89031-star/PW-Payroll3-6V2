@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import config from '../../firebase-applet-config.json' with { type: 'json' };
 import {
   PayrollRecord,
+  PayrollTaxSettings,
   Employee,
   TelegramSettings,
   HrContactSettings,
@@ -21,6 +22,10 @@ import {
   LeaveBalanceTransaction,
   LeaveExpirationRun,
 } from '../types';
+import {
+  DEFAULT_PAYROLL_TAX_SETTINGS,
+  normalizePayrollTaxSettings,
+} from '../utils/payrollTaxEngine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,6 +55,7 @@ const LEAVE_POLICY_LOGS_CACHE_FILE = path.join(DATA_DIR, 'leave_policy_logs_cach
 const LEAVE_REQUESTS_CACHE_FILE = path.join(DATA_DIR, 'leave_requests_cache.json');
 const LEAVE_TX_CACHE_FILE = path.join(DATA_DIR, 'leave_transactions_cache.json');
 const LEAVE_EXP_RUNS_CACHE_FILE = path.join(DATA_DIR, 'leave_expiration_runs_cache.json');
+const TAX_SETTINGS_CACHE_FILE = path.join(DATA_DIR, 'payroll_tax_settings_cache.json');
 
 // In-process per-record mutex queue to prevent concurrent duplicate salary confirmations
 const recordMutationLocks = new Map<string, Promise<unknown>>();
@@ -344,6 +350,7 @@ export async function getAdminFromFirestore(
 export const ALL_SUPERADMIN_PERMISSIONS = [
   'employees',
   'payroll',
+  'tax_settings',
   'telegram_send',
   'telegram_settings',
   'admin_manage',
@@ -372,6 +379,114 @@ export const DEFAULT_VIEWER_PERMISSIONS = [
   'audit_logs',
 ];
 
+export function hasTaxSettingsPermission(authResult: {
+  role?: AdminRoleValue | null;
+  permissions?: string[];
+  isAuthorized?: boolean;
+}): boolean {
+  if (!authResult?.isAuthorized) return false;
+  if (authResult.role === 'superadmin') return true;
+  if (!authResult.role || authResult.role === 'viewer') return false;
+  return Array.isArray(authResult.permissions) && authResult.permissions.includes('tax_settings');
+}
+
+export async function evaluateVerifiedAdminIdentity(params: {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  signInProvider?: string | null;
+  idToken: string;
+  lookupAdmin: (email: string, idToken: string, uid?: string) => Promise<Admin | null>;
+}): Promise<{
+  uid: string;
+  email: string;
+  role: AdminRoleValue;
+  permissions: string[];
+  idToken: string;
+  isAuthorized: boolean;
+}> {
+  const email = (params.email || '').toLowerCase().trim();
+  const isPasswordProvider = params.signInProvider === 'password';
+
+  if (!email) {
+    throw new Error('Forbidden: A valid email address is required.');
+  }
+
+  const isBootstrap = BOOTSTRAP_ADMIN_EMAILS.includes(email);
+  if (isBootstrap) {
+    if (params.emailVerified) {
+      return {
+        uid: params.uid,
+        email,
+        role: 'superadmin',
+        permissions: [...ALL_SUPERADMIN_PERMISSIONS],
+        idToken: params.idToken,
+        isAuthorized: true,
+      };
+    }
+
+    if (isPasswordProvider) {
+      const bootstrapDoc = await params.lookupAdmin(email, params.idToken, params.uid);
+      if (bootstrapDoc && bootstrapDoc.status !== 'disabled' && bootstrapDoc.skipEmailVerification === true) {
+        return {
+          uid: params.uid,
+          email,
+          role: 'superadmin',
+          permissions: [...ALL_SUPERADMIN_PERMISSIONS],
+          idToken: params.idToken,
+          isAuthorized: true,
+        };
+      }
+    }
+
+    throw new Error('Forbidden: A verified email address is required.');
+  }
+
+  if (!params.emailVerified && !isPasswordProvider) {
+    throw new Error('Forbidden: A verified email address is required.');
+  }
+
+  const adminRecord = await params.lookupAdmin(email, params.idToken, params.uid);
+  if (!adminRecord) {
+    throw new Error(`Forbidden: User '${email}' is not an authorized HR administrator.`);
+  }
+
+  if (adminRecord.status === 'disabled') {
+    throw new Error(`Forbidden: Administrator account '${email}' has been disabled.`);
+  }
+
+  if (!params.emailVerified && adminRecord.skipEmailVerification !== true) {
+    throw new Error('Forbidden: A verified email address is required.');
+  }
+
+  const role: AdminRoleValue =
+    adminRecord.role === 'superadmin'
+      ? 'superadmin'
+      : adminRecord.role === 'viewer'
+      ? 'viewer'
+      : 'hr_manager';
+
+  const defaultPerms =
+    role === 'superadmin'
+      ? ALL_SUPERADMIN_PERMISSIONS
+      : role === 'viewer'
+      ? DEFAULT_VIEWER_PERMISSIONS
+      : DEFAULT_HR_MANAGER_PERMISSIONS;
+  const permissions =
+    Array.isArray(adminRecord.permissions) && adminRecord.permissions.length > 0
+      ? adminRecord.permissions
+      : defaultPerms;
+
+  return {
+    uid: params.uid,
+    email,
+    role,
+    permissions,
+    idToken: params.idToken,
+    isAuthorized: true,
+  };
+}
+
 export async function verifyAdminToken(authHeaderOrToken?: string): Promise<{
   uid: string;
   email: string;
@@ -392,59 +507,19 @@ export async function verifyAdminToken(authHeaderOrToken?: string): Promise<{
 
   try {
     const decoded = await adminAuth.verifyIdToken(token);
-    const email = (decoded.email || '').toLowerCase().trim();
+    const signInProvider =
+      typeof decoded?.firebase?.sign_in_provider === 'string'
+        ? decoded.firebase.sign_in_provider
+        : null;
 
-    if (!email || decoded.email_verified !== true) {
-      throw new Error('Forbidden: A verified email address is required.');
-    }
-
-    const isBootstrap = BOOTSTRAP_ADMIN_EMAILS.includes(email);
-    if (isBootstrap) {
-      return {
-        uid: decoded.uid,
-        email,
-        role: 'superadmin',
-        permissions: [...ALL_SUPERADMIN_PERMISSIONS],
-        idToken: token,
-        isAuthorized: true,
-      };
-    }
-
-    const adminRecord = await getAdminFromFirestore(email, token, decoded.uid);
-    if (!adminRecord) {
-      throw new Error(`Forbidden: User '${email}' is not an authorized HR administrator.`);
-    }
-
-    if (adminRecord.status === 'disabled') {
-      throw new Error(`Forbidden: Administrator account '${email}' has been disabled.`);
-    }
-
-    const role: AdminRoleValue =
-      adminRecord.role === 'superadmin'
-        ? 'superadmin'
-        : adminRecord.role === 'viewer'
-        ? 'viewer'
-        : 'hr_manager';
-
-    const defaultPerms =
-      role === 'superadmin'
-        ? ALL_SUPERADMIN_PERMISSIONS
-        : role === 'viewer'
-        ? DEFAULT_VIEWER_PERMISSIONS
-        : DEFAULT_HR_MANAGER_PERMISSIONS;
-    const permissions =
-      Array.isArray(adminRecord.permissions) && adminRecord.permissions.length > 0
-        ? adminRecord.permissions
-        : defaultPerms;
-
-    return {
+    return await evaluateVerifiedAdminIdentity({
       uid: decoded.uid,
-      email,
-      role,
-      permissions,
+      email: decoded.email || '',
+      emailVerified: decoded.email_verified === true,
+      signInProvider,
       idToken: token,
-      isAuthorized: true,
-    };
+      lookupAdmin: getAdminFromFirestore,
+    });
   } catch (err: any) {
     console.error('[ServerFirestore] Token verification failed:', err?.message || err);
     throw new Error(`Authentication failed: ${err?.message || 'Invalid Firebase ID token'}`);
@@ -1184,6 +1259,99 @@ export async function savePublicCmsUrlToFirestore(
     const errBody = await res.text();
     throw new Error(`Firestore rejected Public CMS URL update (HTTP ${res.status}): ${errBody}`);
   }
+}
+
+function readServerTaxSettingsCache(): PayrollTaxSettings {
+  try {
+    if (fs.existsSync(TAX_SETTINGS_CACHE_FILE)) {
+      const raw = fs.readFileSync(TAX_SETTINGS_CACHE_FILE, 'utf-8');
+      return normalizePayrollTaxSettings(JSON.parse(raw));
+    }
+  } catch (err) {
+    console.warn('[ServerFirestore] Could not read tax settings cache:', err);
+  }
+  return normalizePayrollTaxSettings(DEFAULT_PAYROLL_TAX_SETTINGS);
+}
+
+function writeServerTaxSettingsCache(settings: PayrollTaxSettings): void {
+  try {
+    fs.writeFileSync(TAX_SETTINGS_CACHE_FILE, JSON.stringify(settings, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('[ServerFirestore] Could not write tax settings cache:', err);
+  }
+}
+
+export async function getPayrollTaxSettingsFromFirestore(
+  idToken?: string
+): Promise<PayrollTaxSettings> {
+  if (!idToken) {
+    return readServerTaxSettingsCache();
+  }
+
+  const url = `${FIRESTORE_BASE_URL}/telegramSettings/payrollTaxSettings`;
+  try {
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (res.status === 404) {
+      return readServerTaxSettingsCache();
+    }
+    if (!res.ok) {
+      const errBody = await res.text();
+      console.warn(
+        `[ServerFirestore] Failed to read payrollTaxSettings (HTTP ${res.status}): ${summarizeFirestoreHttpError(errBody)}`
+      );
+      return readServerTaxSettingsCache();
+    }
+    const doc = await res.json();
+    const normalized = normalizePayrollTaxSettings(parseFirestoreDoc<PayrollTaxSettings>(doc));
+    writeServerTaxSettingsCache(normalized);
+    return normalized;
+  } catch (err) {
+    console.warn('[ServerFirestore] Error reading payrollTaxSettings:', err);
+    return readServerTaxSettingsCache();
+  }
+}
+
+export async function savePayrollTaxSettingsToFirestore(
+  settings: PayrollTaxSettings,
+  idToken: string
+): Promise<PayrollTaxSettings> {
+  const normalized = normalizePayrollTaxSettings({
+    ...settings,
+    id: 'payrollTaxSettings',
+  });
+  const payload: PayrollTaxSettings = {
+    ...normalized,
+    id: 'payrollTaxSettings',
+  };
+
+  const url = `${FIRESTORE_BASE_URL}/telegramSettings/payrollTaxSettings`;
+  const fields: Record<string, any> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (v !== undefined) {
+      fields[k] = toFirestoreValue(v);
+    }
+  }
+
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ fields }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text();
+    throw new Error(
+      `Firestore rejected Tax & FX Settings update (HTTP ${res.status}): ${summarizeFirestoreHttpError(errBody)}`
+    );
+  }
+
+  writeServerTaxSettingsCache(payload);
+  return payload;
 }
 
 /**

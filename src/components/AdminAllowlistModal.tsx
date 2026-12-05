@@ -49,6 +49,22 @@ interface AdminAllowlistModalProps {
   onClose: () => void;
 }
 
+const ASSIGNABLE_PERMISSIONS = [
+  { id: 'employees', label: 'Employees' },
+  { id: 'payroll', label: 'Monthly Payroll' },
+  { id: 'tax_settings', label: 'Tax & FX Settings' },
+  { id: 'telegram_send', label: 'Send Telegram' },
+  { id: 'audit_logs', label: 'Audit Logs' },
+  { id: 'leave_view', label: 'Leave View' },
+  { id: 'leave_requests', label: 'Leave Requests' },
+  { id: 'leave_approve', label: 'Approve Leave' },
+  { id: 'leave_adjust', label: 'Adjust Balance' },
+  { id: 'leave_policies', label: 'Leave Policies' },
+  { id: 'leave_expire', label: 'Year-End Expire' },
+] as const;
+
+const VIEWER_ALLOWED_PERMISSIONS = ['employees', 'payroll', 'leave_view', 'audit_logs'];
+
 export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
   language,
   onClose,
@@ -67,6 +83,8 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
   const [newPermissions, setNewPermissions] = useState<string[]>(getDefaultPermissionsForRole('hr_manager'));
   const [submitting, setSubmitting] = useState(false);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [editingPermsEmail, setEditingPermsEmail] = useState<string | null>(null);
+  const [editingPermissions, setEditingPermissions] = useState<string[]>([]);
   const [pendingDelete, setPendingDelete] = useState<{ id: string; email: string } | null>(null);
   const [issuedCredentials, setIssuedCredentials] = useState<{
     email: string;
@@ -397,8 +415,8 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
     const loginLink = cmsLoginUrl || cmsAccessUrl || (typeof window !== 'undefined' ? window.location.origin : '');
     const text =
       language === 'zh'
-        ? `HR 薪资系统登录凭据\n登录地址: ${loginLink}\n登录邮箱: ${issuedCredentials.email}\n初始密码: ${issuedCredentials.password}\n说明: 首次登录前请先点击发往您邮箱的 Firebase 验证链接，再使用上述邮箱与密码登录。`
-        : `HR Salary CMS Login Credentials\nURL: ${loginLink}\nEmail: ${issuedCredentials.email}\nInitial Password: ${issuedCredentials.password}\nNote: Open the verification link sent to your email before your first sign-in.`;
+        ? `HR 薪资系统登录凭据\n登录地址: ${loginLink}\n登录邮箱: ${issuedCredentials.email}\n登录密码: ${issuedCredentials.password}\n说明: 账号已立即启用，无需邮箱验证，可直接使用上述邮箱与密码登录。`
+        : `HR Salary CMS Login Credentials\nURL: ${loginLink}\nEmail: ${issuedCredentials.email}\nPassword: ${issuedCredentials.password}\nNote: Account is active immediately (no email verification required). Sign in directly with this email and password.`;
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(text);
@@ -442,6 +460,8 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
     const assignedPerms =
       newRole === 'superadmin'
         ? getDefaultPermissionsForRole('superadmin')
+        : newRole === 'viewer'
+        ? newPermissions.filter((p) => VIEWER_ALLOWED_PERMISSIONS.includes(p))
         : newPermissions.length > 0
         ? newPermissions
         : getDefaultPermissionsForRole('hr_manager');
@@ -452,6 +472,8 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
         provisionOutcome = await provisionAdminEmailPassword(cleanEmail, trimmedPassword, newName.trim());
       }
 
+      const provisionedDirectLogin = provisionOutcome?.status === 'created';
+
       if (isDemoMode) {
         const demoItem: Admin = {
           id: cleanEmail,
@@ -460,11 +482,18 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
           role: newRole,
           status: 'active',
           permissions: assignedPerms,
+          ...(trimmedPassword
+            ? {
+                skipEmailVerification: true,
+                createdBySuperAdmin: true,
+                authProvisionedBy: actorEmail,
+              }
+            : {}),
           createdAt: new Date().toISOString(),
         };
         setAdmins((prev) => [...prev.filter((a) => a.email !== cleanEmail), demoItem]);
         if (trimmedPassword) {
-          provisionOutcome = { status: 'created', verificationSent: true };
+          provisionOutcome = { status: 'created', verificationSent: false };
         }
       } else {
         await addAdmin(
@@ -474,6 +503,13 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
             role: newRole,
             status: 'active',
             permissions: assignedPerms,
+            ...(provisionedDirectLogin
+              ? {
+                  skipEmailVerification: true,
+                  createdBySuperAdmin: true,
+                  authProvisionedBy: actorEmail,
+                }
+              : {}),
           },
           actorEmail
         );
@@ -483,12 +519,12 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
         setIssuedCredentials({
           email: cleanEmail,
           password: trimmedPassword,
-          verificationSent: provisionOutcome.verificationSent,
+          verificationSent: false,
         });
         setNotice(
           language === 'zh'
-            ? `已添加管理员 ${cleanEmail} 并分配初始密码。请复制下方凭据发给该管理员，并提醒其查收邮箱验证链接。`
-            : `Added ${cleanEmail} and provisioned their initial password. Copy the credentials below for the admin.`
+            ? `已创建管理员 ${cleanEmail} 并分配密码。账号已立即启用，无需邮箱验证，可直接登录。`
+            : `Created ${cleanEmail} with assigned password. Account is active immediately — no email verification required.`
         );
       } else if (provisionOutcome?.status === 'already_exists') {
         setNotice(
@@ -643,6 +679,60 @@ export const AdminAllowlistModal: React.FC<AdminAllowlistModalProps> = ({
     } catch (err: any) {
       console.error(err);
       setErrorMsg(err?.message || 'Failed to remove admin from Firestore.');
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const handleOpenEditPermissions = (admin: Admin) => {
+    if (!isSuperAdmin || admin.role === 'superadmin') return;
+    if (editingPermsEmail === admin.email) {
+      setEditingPermsEmail(null);
+      return;
+    }
+    const basePerms =
+      Array.isArray(admin.permissions) && admin.permissions.length > 0
+        ? admin.permissions
+        : getDefaultPermissionsForRole(admin.role);
+    setEditingPermsEmail(admin.email);
+    setEditingPermissions(basePerms);
+    setErrorMsg(null);
+    setNotice(null);
+  };
+
+  const handleSaveAdminPermissions = async (admin: Admin) => {
+    if (!isSuperAdmin || admin.role === 'superadmin') return;
+    const sanitizedPerms =
+      admin.role === 'viewer'
+        ? editingPermissions.filter((p) => VIEWER_ALLOWED_PERMISSIONS.includes(p))
+        : editingPermissions;
+
+    setErrorMsg(null);
+    setNotice(null);
+    setActionBusyId(admin.email);
+    try {
+      if (isDemoMode) {
+        setAdmins((prev) =>
+          prev.map((a) => (a.email === admin.email ? { ...a, permissions: sanitizedPerms } : a))
+        );
+      } else {
+        await addAdmin(
+          {
+            ...admin,
+            permissions: sanitizedPerms,
+          },
+          actorEmail
+        );
+      }
+      setEditingPermsEmail(null);
+      setNotice(
+        language === 'zh'
+          ? `已更新 ${admin.email} 的权限设置并立即生效。`
+          : `Updated permissions for ${admin.email}. Changes apply immediately.`
+      );
+    } catch (err: any) {
+      console.error(err);
+      setErrorMsg(err?.message || 'Failed to save admin permissions.');
     } finally {
       setActionBusyId(null);
     }
@@ -1028,8 +1118,8 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                   </div>
                   <p className="text-[11px] text-blue-900/90">
                     {language === 'zh'
-                      ? '提示：系统已向该邮箱发送验证邮件。员工首次登录前请先打开邮箱点击验证链接，之后即可使用上述邮箱与密码登录。'
-                      : 'Note: A verification email has been sent. The admin must click the verification link in their inbox before their first sign-in.'}
+                      ? '提示：该账号已立即激活，无需邮件验证。管理员可直接使用上方邮箱与密码登录。'
+                      : 'Active immediately: No email verification required. The admin can sign in directly with this email and password.'}
                   </p>
                 </div>
               )}
@@ -1173,24 +1263,15 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                     Assigned Permissions:
                   </div>
                   <div className="flex flex-wrap gap-3 text-[11px] text-slate-700">
-                    {[
-                      { id: 'employees', label: 'Employees' },
-                      { id: 'payroll', label: 'Monthly Payroll' },
-                      { id: 'telegram_send', label: 'Send Telegram' },
-                      { id: 'audit_logs', label: 'Audit Logs' },
-                      { id: 'leave_view', label: 'Leave View' },
-                      { id: 'leave_requests', label: 'Leave Requests' },
-                      { id: 'leave_approve', label: 'Approve Leave' },
-                      { id: 'leave_adjust', label: 'Adjust Balance' },
-                      { id: 'leave_policies', label: 'Leave Policies' },
-                      { id: 'leave_expire', label: 'Year-End Expire' },
-                    ].map((perm) => {
+                    {ASSIGNABLE_PERMISSIONS.map((perm) => {
                       const checked = newRole === 'superadmin' || newPermissions.includes(perm.id);
-                      const isLockedOutForViewer = newRole === 'viewer' && !['employees', 'payroll', 'leave_view', 'audit_logs'].includes(perm.id);
+                      const isLockedOutForViewer =
+                        newRole === 'viewer' && !VIEWER_ALLOWED_PERMISSIONS.includes(perm.id);
                       return (
                         <label key={perm.id} className="flex items-center gap-1.5 cursor-pointer select-none">
                           <input
                             type="checkbox"
+                            data-testid={`new-admin-perm-${perm.id}`}
                             disabled={newRole === 'superadmin' || isLockedOutForViewer}
                             checked={isLockedOutForViewer ? false : checked}
                             onChange={(e) => {
@@ -1240,90 +1321,169 @@ firebase deploy --only hosting --project gen-lang-client-0566822470`}</pre>
                     configuredAdmins.map((a) => {
                       const isDisabled = a.status === 'disabled';
                       const isBusy = actionBusyId === a.email;
+                      const isEditingPerms = editingPermsEmail === a.email;
                       return (
                         <div
                           key={a.id || a.email}
                           data-testid={`admin-row-${a.email}`}
-                          className={`p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs ${
+                          className={`p-3 space-y-2.5 text-xs ${
                             isDisabled ? 'bg-slate-50/90 opacity-80' : 'hover:bg-slate-50'
                           }`}
                         >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <Mail className={`w-4 h-4 shrink-0 ${isDisabled ? 'text-slate-300' : 'text-slate-400'}`} />
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="font-mono font-medium text-slate-800 truncate">{a.email}</span>
-                                <span
-                                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
-                                    isDisabled
-                                      ? 'bg-amber-100 text-amber-800'
-                                      : 'bg-emerald-100 text-emerald-800'
-                                  }`}
-                                >
-                                  {isDisabled ? 'Disabled' : 'Active'}
-                                </span>
-                              </div>
-                              <div className="text-[10px] text-slate-400 truncate">
-                                {a.name || 'Admin'}
+                          <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <Mail className={`w-4 h-4 shrink-0 ${isDisabled ? 'text-slate-300' : 'text-slate-400'}`} />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-mono font-medium text-slate-800 truncate">{a.email}</span>
+                                  <span
+                                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                      isDisabled
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-emerald-100 text-emerald-800'
+                                    }`}
+                                  >
+                                    {isDisabled ? 'Disabled' : 'Active'}
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-slate-400 truncate">
+                                  {a.name || 'Admin'}
+                                  {a.role !== 'superadmin' && a.permissions?.includes('tax_settings')
+                                    ? ' • Tax & FX Settings'
+                                    : ''}
+                                </div>
                               </div>
                             </div>
-                          </div>
 
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <select
-                              value={a.role}
-                              disabled={isBusy}
-                              onChange={(e) => handleRoleChange(a, e.target.value as AdminRoleValue)}
-                              className="text-[11px] px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 disabled:opacity-50"
-                              aria-label={`Role for ${a.email}`}
-                            >
-                              <option value="hr_manager">{t.hrManager}</option>
-                              <option value="viewer">{t.viewer}</option>
-                              <option value="superadmin">{t.superadmin}</option>
-                            </select>
+                            <div className="flex items-center gap-1.5 flex-wrap justify-end shrink-0">
+                              <select
+                                value={a.role}
+                                disabled={isBusy}
+                                onChange={(e) => handleRoleChange(a, e.target.value as AdminRoleValue)}
+                                className="text-[11px] px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 disabled:opacity-50"
+                                aria-label={`Role for ${a.email}`}
+                              >
+                                <option value="hr_manager">{t.hrManager}</option>
+                                <option value="viewer">{t.viewer}</option>
+                                <option value="superadmin">{t.superadmin}</option>
+                              </select>
 
-                            {!isDemoMode && (
+                              {a.role !== 'superadmin' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleOpenEditPermissions(a)}
+                                  data-testid={`edit-admin-permissions-${a.email}`}
+                                  className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-semibold transition disabled:opacity-50 ${
+                                    isEditingPerms
+                                      ? 'border-blue-600 bg-blue-600 text-white'
+                                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                                  }`}
+                                  title={language === 'zh' ? '分配或修改管理员权限' : 'Edit Assigned Permissions'}
+                                >
+                                  <ShieldCheck className="w-3 h-3" />
+                                  <span>{language === 'zh' ? '权限' : 'Permissions'}</span>
+                                </button>
+                              )}
+
+                              {!isDemoMode && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleSendPasswordResetForAdmin(a.email)}
+                                  data-testid={`reset-admin-password-${a.email}`}
+                                  className="flex items-center gap-1 px-2 py-1 rounded border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 text-[11px] font-semibold transition disabled:opacity-50"
+                                  title={language === 'zh' ? '发送重置密码邮件' : 'Send Password Reset Email'}
+                                >
+                                  <KeyRound className="w-3 h-3" />
+                                  <span>{language === 'zh' ? '重置密码' : 'Reset'}</span>
+                                </button>
+                              )}
+
                               <button
                                 type="button"
                                 disabled={isBusy}
-                                onClick={() => handleSendPasswordResetForAdmin(a.email)}
-                                data-testid={`reset-admin-password-${a.email}`}
-                                className="flex items-center gap-1 px-2 py-1 rounded border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 text-[11px] font-semibold transition disabled:opacity-50"
-                                title={language === 'zh' ? '发送重置密码邮件' : 'Send Password Reset Email'}
+                                onClick={() => handleToggleStatus(a)}
+                                data-testid={`toggle-admin-status-${a.email}`}
+                                className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-semibold transition disabled:opacity-50 ${
+                                  isDisabled
+                                    ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                                    : 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                }`}
+                                title={isDisabled ? 'Enable Admin' : 'Disable Admin'}
                               >
-                                <KeyRound className="w-3 h-3" />
-                                <span>{language === 'zh' ? '重置密码' : 'Reset'}</span>
+                                {isDisabled ? <UserCheck className="w-3 h-3" /> : <Ban className="w-3 h-3" />}
+                                <span>{isDisabled ? 'Enable' : 'Disable'}</span>
                               </button>
-                            )}
 
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleToggleStatus(a)}
-                              data-testid={`toggle-admin-status-${a.email}`}
-                              className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-semibold transition disabled:opacity-50 ${
-                                isDisabled
-                                  ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                                  : 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
-                              }`}
-                              title={isDisabled ? 'Enable Admin' : 'Disable Admin'}
-                            >
-                              {isDisabled ? <UserCheck className="w-3 h-3" /> : <Ban className="w-3 h-3" />}
-                              <span>{isDisabled ? 'Enable' : 'Disable'}</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => setPendingDelete({ id: a.id || a.email, email: a.email })}
-                              data-testid={`delete-admin-btn-${a.email}`}
-                              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition disabled:opacity-50"
-                              title="Delete Admin"
-                              aria-label={`Delete ${a.email}`}
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => setPendingDelete({ id: a.id || a.email, email: a.email })}
+                                data-testid={`delete-admin-btn-${a.email}`}
+                                className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition disabled:opacity-50"
+                                title="Delete Admin"
+                                aria-label={`Delete ${a.email}`}
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
                           </div>
+
+                          {isEditingPerms && a.role !== 'superadmin' && (
+                            <div
+                              data-testid={`admin-permissions-editor-${a.email}`}
+                              className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2.5"
+                            >
+                              <div className="text-[11px] font-semibold text-slate-700">
+                                {language === 'zh' ? `编辑 ${a.email} 的权限：` : `Assigned Permissions for ${a.email}:`}
+                              </div>
+                              <div className="flex flex-wrap gap-3 text-[11px] text-slate-700">
+                                {ASSIGNABLE_PERMISSIONS.map((perm) => {
+                                  const isLockedOutForViewer =
+                                    a.role === 'viewer' && !VIEWER_ALLOWED_PERMISSIONS.includes(perm.id);
+                                  const checked = !isLockedOutForViewer && editingPermissions.includes(perm.id);
+                                  return (
+                                    <label key={perm.id} className="flex items-center gap-1.5 cursor-pointer select-none">
+                                      <input
+                                        type="checkbox"
+                                        data-testid={`edit-admin-perm-${a.email}-${perm.id}`}
+                                        disabled={isLockedOutForViewer || isBusy}
+                                        checked={checked}
+                                        onChange={(e) => {
+                                          if (e.target.checked) {
+                                            setEditingPermissions((prev) => Array.from(new Set([...prev, perm.id])));
+                                          } else {
+                                            setEditingPermissions((prev) => prev.filter((p) => p !== perm.id));
+                                          }
+                                        }}
+                                        className="rounded border-slate-300 text-blue-600"
+                                      />
+                                      <span>{perm.label}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                              <div className="flex items-center justify-end gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingPermsEmail(null)}
+                                  className="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-[11px] font-semibold hover:bg-slate-100"
+                                >
+                                  {language === 'zh' ? '取消' : 'Cancel'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  data-testid={`save-admin-permissions-${a.email}`}
+                                  onClick={() => handleSaveAdminPermissions(a)}
+                                  className="px-3 py-1 rounded bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold disabled:opacity-50"
+                                >
+                                  {isBusy ? 'Saving...' : language === 'zh' ? '保存权限' : 'Save Permissions'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       );
                     })}

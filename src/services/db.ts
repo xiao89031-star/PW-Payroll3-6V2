@@ -130,6 +130,7 @@ export function getDefaultPermissionsForRole(role: AdminRoleValue): string[] {
     return [
       'employees',
       'payroll',
+      'tax_settings',
       'telegram_send',
       'telegram_settings',
       'admin_manage',
@@ -421,6 +422,15 @@ export async function addAdmin(admin: Admin, actedByEmail?: string): Promise<voi
     createdAt: admin.createdAt || now,
     updatedAt: now,
     updatedBy: actor,
+    ...(typeof admin.skipEmailVerification === 'boolean'
+      ? { skipEmailVerification: admin.skipEmailVerification }
+      : {}),
+    ...(typeof admin.createdBySuperAdmin === 'boolean'
+      ? { createdBySuperAdmin: admin.createdBySuperAdmin }
+      : {}),
+    ...(typeof admin.authProvisionedBy === 'string' && admin.authProvisionedBy.trim()
+      ? { authProvisionedBy: admin.authProvisionedBy.trim().toLowerCase() }
+      : {}),
   };
 
   try {
@@ -2133,20 +2143,54 @@ export async function savePayrollTaxSettings(
   setLocal(STORAGE_KEYS.PAYROLL_TAX_SETTINGS, payload);
 
   if (auth.currentUser) {
+    let savedViaBackend = false;
     try {
-      const docRef = doc(db, 'telegramSettings', PAYROLL_TAX_SETTINGS_DOC_ID);
-      await setDoc(docRef, payload, { merge: true });
-      await addAuditLog(
-        'payroll_tax_settings_updated',
-        `Updated Payroll Tax & Exchange Rate Settings (1 USD = ${payload.exchangeRateKhr.toLocaleString()} KHR, Tax ${payload.salaryTaxEnabled ? 'Enabled' : 'Disabled'}, Social Security ${payload.socialSecurity.enabled ? 'Enabled' : 'Disabled'})`,
-        adminEmail
-      );
-    } catch (error) {
-      handleFirestoreError(
-        error,
-        OperationType.WRITE,
-        `telegramSettings/${PAYROLL_TAX_SETTINGS_DOC_ID}`
-      );
+      const idToken = await auth.currentUser.getIdToken();
+      const apiRes = await fetch(getApiUrl('/api/tax-settings'), {
+        method: 'POST',
+        headers: buildAdminAuthHeaders(idToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      });
+      if (apiRes.ok) {
+        const apiData = await apiRes.json().catch(() => null);
+        const serverSaved = apiData?.settings
+          ? normalizePayrollTaxSettings(apiData.settings)
+          : payload;
+        setLocal(STORAGE_KEYS.PAYROLL_TAX_SETTINGS, serverSaved);
+        return serverSaved;
+      }
+      if (apiRes.status === 400 || apiRes.status === 401 || apiRes.status === 403) {
+        const errData = await apiRes.json().catch(() => null);
+        throw new Error(errData?.error || 'You do not have permission to modify Tax & FX Settings.');
+      }
+    } catch (apiErr: any) {
+      if (
+        apiErr instanceof Error &&
+        /(permission|forbidden|unauthorized|invalid payroll tax|exchange rate|bracket|social security)/i.test(
+          apiErr.message
+        )
+      ) {
+        throw apiErr;
+      }
+      // Static-only hosting without Express API: fall through to direct Firestore write guarded by firestore.rules
+    }
+
+    if (!savedViaBackend) {
+      try {
+        const docRef = doc(db, 'telegramSettings', PAYROLL_TAX_SETTINGS_DOC_ID);
+        await setDoc(docRef, payload, { merge: true });
+        await addAuditLog(
+          'payroll_tax_settings_updated',
+          `Updated Payroll Tax & Exchange Rate Settings (1 USD = ${payload.exchangeRateKhr.toLocaleString()} KHR, Tax ${payload.salaryTaxEnabled ? 'Enabled' : 'Disabled'}, Social Security ${payload.socialSecurity.enabled ? 'Enabled' : 'Disabled'})`,
+          adminEmail
+        );
+      } catch (error) {
+        handleFirestoreError(
+          error,
+          OperationType.WRITE,
+          `telegramSettings/${PAYROLL_TAX_SETTINGS_DOC_ID}`
+        );
+      }
     }
   } else {
     await addAuditLog(

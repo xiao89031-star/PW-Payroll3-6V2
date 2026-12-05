@@ -1,1 +1,218 @@
-{}
+{
+  "2026-11_2323": {
+    "id": "2026-11_2323",
+    "customDeductions": [
+      {
+        "id": "deduct_tax_1796349987491_ny8i",
+        "label": "Salary Tax",
+        "amount": 0,
+        "createdAt": "2026-12-04T02:06:27.491Z",
+        "updatedAt": "2026-12-04T02:06:27.491Z",
+        "systemType": "salary_tax",
+        "rateDisplay": "0%",
+        "isManualOverride": false
+      },
+      {
+        "id": "deduct_nssf_1796349987491_w9k3",
+        "label": "Social Security (NSSF)",
+        "amount": 4,
+        "createdAt": "2026-12-04T02:06:27.491Z",
+        "updatedAt": "2026-12-04T02:06:27.491Z",
+        "systemType": "social_security",
+        "rateDisplay": "2%",
+        "isManualOverride": false
+      }
+    ],
+    "department": "Staff",
+    "confirmationStatus": "confirmed",
+    "payrollMonth": "2026-11",
+    "overtimeRecords": [],
+    "customAllowances": [],
+    "messageError": null,
+    "payrollRecordId": "2026-11_2323",
+    "salaryFields": {
+      "税前工资 Gross Salary": 200,
+      "姓名": "RA",
+      "Employee ID": "2323",
+      "应发工资 Net Salary": 196,
+      "证件号": "2223",
+      "扣款合计": 4,
+      "补贴合计": 0,
+      "基本工资": 200,
+      "岗位": "Staff"
+    },
+    "confirmedByChatId": "633957537",
+    "taxSnapshot": {
+      "snapshotAt": "2026-12-04T02:06:27.491Z",
+      "exchangeRateKhr": 4100,
+      "salaryTaxEnabled": true,
+      "socialSecurity": {
+        "enabled": true,
+        "mode": "percentage",
+        "amountUsd": 6,
+        "label": "Social Security (NSSF)",
+        "ratePercent": 2
+      },
+      "socialSecurityOverridden": false,
+      "taxableIncomeKhr": 820000,
+      "taxBrackets": [
+        {
+          "minKhr": 0,
+          "maxKhr": 1500000,
+          "ratePercent": 0,
+          "id": "bracket_0"
+        },
+        {
+          "id": "bracket_5",
+          "minKhr": 1500001,
+          "ratePercent": 5,
+          "maxKhr": 2000000
+        },
+        {
+          "maxKhr": 8500000,
+          "ratePercent": 10,
+          "id": "bracket_10",
+          "minKhr": 2000001
+        },
+        {
+          "minKhr": 8500001,
+          "id": "bracket_15",
+          "ratePercent": 15,
+          "maxKhr": 12500000
+        },
+        {
+          "minKhr": 12500001,
+          "id": "bracket_20",
+          "ratePercent": 20,
+          "maxKhr": null
+        }
+      ],
+      "taxOverridden": false,
+      "socialSecurityRemoved": false,
+      "taxCalculationMethod": "progressive_marginal",
+      "taxRemoved": false,
+      "appliedTaxRatePercent": 0
+    },
+    "telegramBindingStatus": "registered",
+    "confirmedAt": "2026-12-04T02:03:50.680Z",
+    "netSalary": 196,
+    "employeeId": "2323",
+    "messageStatus": "sent",
+    "telegramMessageId": 533,
+    "employeeName": "RA",
+    "telegramChatId": "633957537",
+    "telegramUsername": "",
+    "updatedDate": "2026-12-04T02:10:42.714Z",
+    "messageSentAt": "2026-12-04T02:10:42.714Z",
+    "position": "Staff",
+    "createdDate": "2026-12-04T02:06:27.491Z"
+  },
+  "2026-12_2323": {
+    "id": "2026-12_2323",
+    "payrollMonth": "2026-12",
+    "telegramBindingStatus": "registered",
+    "messageStatus": "sent",
+    "telegramUsername": "",
+    "payrollRecordId": "2026-12_2323",
+    "netSalary": 196,
+    "overtimeRecords": [],
+    "employeeId": "2323",
+    "position": "Staff",
+    "messageError": null,
+    "messageSentAt": "2026-12-04T07:13:36.965Z",
+    "confirmationStatus": "confirmed",
+    "confirmedAt": "2026-12-03T15:36:37.091Z",
+    "customDeductions": [
+      {
+        "id": "deduct_tax_1796347521315_mk05",
+        "label": "Salary Tax",
+        "amount": 0,
+        "createdAt": "2026-12-04T01:25:21.314Z",
+        "updatedAt": "2026-12-04T01:25:21.314Z",
+        "systemType": "salary_tax",
+        "rateDisplay": "0%",
+        "isManualOverride": false
+      },
+      {
+        "id": "deduct_nssf_1796347521315_imyq",
+        "label": "Social Security (NSSF)",
+        "amount": 4,
+        "createdAt": "2026-12-04T01:25:21.314Z",
+        "updatedAt": "2026-12-04T01:25:21.314Z",
+        "systemType": "social_security",
+        "rateDisplay": "2%",
+        "isManualOverride": false
+      }
+    ],
+    "confirmedByChatId": "633957537",
+    "taxSnapshot": {
+      "salaryTaxEnabled": true,
+      "appliedTaxRatePercent": 0,
+      "taxableIncomeKhr": 820000,
+      "taxCalculationMethod": "progressive_marginal",
+      "socialSecurity": {
+        "amountUsd": 6,
+        "enabled": true,
+        "label": "Social Security (NSSF)",
+        "mode": "percentage",
+        "ratePercent": 2
+      },
+      "snapshotAt": "2026-12-04T01:25:21.314Z",
+      "socialSecurityRemoved": false,
+      "socialSecurityOverridden": false,
+      "taxOverridden": false,
+      "taxRemoved": false,
+      "exchangeRateKhr": 4100,
+      "taxBrackets": [
+        {
+          "id": "bracket_0",
+          "maxKhr": 1500000,
+          "minKhr": 0,
+          "ratePercent": 0
+        },
+        {
+          "minKhr": 1500001,
+          "maxKhr": 2000000,
+          "id": "bracket_5",
+          "ratePercent": 5
+        },
+        {
+          "minKhr": 2000001,
+          "id": "bracket_10",
+          "maxKhr": 8500000,
+          "ratePercent": 10
+        },
+        {
+          "id": "bracket_15",
+          "minKhr": 8500001,
+          "ratePercent": 15,
+          "maxKhr": 12500000
+        },
+        {
+          "id": "bracket_20",
+          "maxKhr": null,
+          "ratePercent": 20,
+          "minKhr": 12500001
+        }
+      ]
+    },
+    "salaryFields": {
+      "姓名": "RA",
+      "Employee ID": "2323",
+      "证件号": "2223",
+      "基本工资": 200,
+      "税前工资 Gross Salary": 200,
+      "补贴合计": 0,
+      "扣款合计": 4,
+      "岗位": "Staff",
+      "应发工资 Net Salary": 196
+    },
+    "createdDate": "2026-12-04T01:25:21.314Z",
+    "employeeName": "RA",
+    "department": "Staff",
+    "updatedDate": "2026-12-04T07:13:36.965Z",
+    "telegramMessageId": 535,
+    "customAllowances": [],
+    "telegramChatId": "633957537"
+  }
+}

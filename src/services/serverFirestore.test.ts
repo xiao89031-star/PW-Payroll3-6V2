@@ -179,3 +179,171 @@ test('getAllPayrollRecordsFromFirestore uses POST :runQuery with Bearer token an
     restoreFile(RECORDS_CACHE_FILE, origRecords);
   }
 });
+
+test('hasTaxSettingsPermission & /api/tax-settings handlers enforce RBAC strictly', async () => {
+  const { hasTaxSettingsPermission, evaluateVerifiedAdminIdentity } = await import('./serverFirestore');
+  const { processTaxSettingsGet, processTaxSettingsSave } = await import('../../server');
+  const { DEFAULT_PAYROLL_TAX_SETTINGS } = await import('../utils/payrollTaxEngine');
+
+  assert.equal(hasTaxSettingsPermission({ isAuthorized: false, role: 'superadmin', permissions: ['tax_settings'] }), false);
+  assert.equal(hasTaxSettingsPermission({ isAuthorized: true, role: 'superadmin', permissions: [] }), true);
+  assert.equal(hasTaxSettingsPermission({ isAuthorized: true, role: 'hr_manager', permissions: ['payroll'] }), false);
+  assert.equal(hasTaxSettingsPermission({ isAuthorized: true, role: 'hr_manager', permissions: ['payroll', 'tax_settings'] }), true);
+  assert.equal(hasTaxSettingsPermission({ isAuthorized: true, role: 'viewer', permissions: ['tax_settings'] }), false);
+
+  // Unauthenticated -> 401
+  const unauthGet = await processTaxSettingsGet({
+    isAuthorized: false,
+    email: '',
+    role: null,
+    permissions: [],
+  });
+  assert.equal(unauthGet.status, 401);
+
+  // Unauthorized hr_manager without tax_settings -> 403 on GET & POST
+  const deniedAuth = {
+    isAuthorized: true,
+    email: 'hr@company.com',
+    role: 'hr_manager' as const,
+    permissions: ['employees', 'payroll'],
+    idToken: 'tok_hr',
+  };
+  const deniedGet = await processTaxSettingsGet(deniedAuth);
+  assert.equal(deniedGet.status, 403);
+  const deniedPost = await processTaxSettingsSave(deniedAuth, DEFAULT_PAYROLL_TAX_SETTINGS);
+  assert.equal(deniedPost.status, 403);
+
+  // Viewer -> 403 even if tax_settings somehow attached
+  const viewerPost = await processTaxSettingsSave(
+    {
+      isAuthorized: true,
+      email: 'viewer@company.com',
+      role: 'viewer',
+      permissions: ['tax_settings'],
+      idToken: 'tok_viewer',
+    },
+    DEFAULT_PAYROLL_TAX_SETTINGS
+  );
+  assert.equal(viewerPost.status, 403);
+
+  // Authorized hr_manager WITH tax_settings -> invalid payload 400, valid payload 200
+  const grantedAuth = {
+    isAuthorized: true,
+    email: 'taxmgr@company.com',
+    role: 'hr_manager' as const,
+    permissions: ['payroll', 'tax_settings'],
+    idToken: 'tok_taxmgr',
+  };
+  const invalidPost = await processTaxSettingsSave(grantedAuth, {
+    ...DEFAULT_PAYROLL_TAX_SETTINGS,
+    exchangeRateKhr: -5,
+  });
+  assert.equal(invalidPost.status, 400);
+
+  let auditSaved = false;
+  const okPost = await processTaxSettingsSave(
+    grantedAuth,
+    { ...DEFAULT_PAYROLL_TAX_SETTINGS, exchangeRateKhr: 4100 },
+    {
+      saveTaxSettings: async (s) => s,
+      saveAuditLog: async () => {
+        auditSaved = true;
+        return true;
+      },
+    }
+  );
+  assert.equal(okPost.status, 200);
+  assert.equal(okPost.body.settings.exchangeRateKhr, 4100);
+  assert.equal(auditSaved, true);
+
+  // Super Admin always retains access
+  const superGet = await processTaxSettingsGet(
+    {
+      isAuthorized: true,
+      email: 'tttaaa220011@gmail.com',
+      role: 'superadmin',
+      permissions: [],
+      idToken: 'tok_super',
+    },
+    { getTaxSettings: async () => DEFAULT_PAYROLL_TAX_SETTINGS }
+  );
+  assert.equal(superGet.status, 200);
+
+  // evaluateVerifiedAdminIdentity: Super Admin-created password admin succeeds without email_verified
+  const provisionedResult = await evaluateVerifiedAdminIdentity({
+    uid: 'uid_new_admin',
+    email: 'new.admin@company.com',
+    emailVerified: false,
+    signInProvider: 'password',
+    idToken: 'tok_new',
+    lookupAdmin: async () => ({
+      id: 'new.admin@company.com',
+      email: 'new.admin@company.com',
+      role: 'hr_manager',
+      status: 'active',
+      skipEmailVerification: true,
+      createdBySuperAdmin: true,
+      permissions: ['employees', 'payroll', 'tax_settings'],
+    }),
+  });
+  assert.equal(provisionedResult.isAuthorized, true);
+  assert.equal(provisionedResult.role, 'hr_manager');
+  assert.ok(provisionedResult.permissions.includes('tax_settings'));
+
+  // Non-provisioned unverified password user is rejected
+  await assert.rejects(
+    evaluateVerifiedAdminIdentity({
+      uid: 'uid_self',
+      email: 'self@company.com',
+      emailVerified: false,
+      signInProvider: 'password',
+      idToken: 'tok_self',
+      lookupAdmin: async () => ({
+        id: 'self@company.com',
+        email: 'self@company.com',
+        role: 'hr_manager',
+        status: 'active',
+      }),
+    }),
+    /verified email/i
+  );
+
+  // Unverified Google provider cannot bypass verification even if skipEmailVerification=true
+  await assert.rejects(
+    evaluateVerifiedAdminIdentity({
+      uid: 'uid_google',
+      email: 'g@company.com',
+      emailVerified: false,
+      signInProvider: 'google.com',
+      idToken: 'tok_g',
+      lookupAdmin: async () => ({
+        id: 'g@company.com',
+        email: 'g@company.com',
+        role: 'hr_manager',
+        status: 'active',
+        skipEmailVerification: true,
+      }),
+    }),
+    /verified email/i
+  );
+
+  // Disabled provisioned admin is rejected immediately
+  await assert.rejects(
+    evaluateVerifiedAdminIdentity({
+      uid: 'uid_disabled',
+      email: 'disabled@company.com',
+      emailVerified: false,
+      signInProvider: 'password',
+      idToken: 'tok_disabled',
+      lookupAdmin: async () => ({
+        id: 'disabled@company.com',
+        email: 'disabled@company.com',
+        role: 'hr_manager',
+        status: 'disabled',
+        skipEmailVerification: true,
+      }),
+    }),
+    /disabled/i
+  );
+});
+
